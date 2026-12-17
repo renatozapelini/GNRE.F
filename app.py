@@ -466,14 +466,45 @@ class AppGNRE:
         moldura = Quadro(corpo, bg=FUNDO)
         moldura.pack(side="left", fill="both", expand=True, padx=16, pady=(8, 6))
 
+        self._montar_abas(moldura)
         self.area_form = Quadro(moldura, bg=FUNDO)
         self.area_form.pack(fill="x")
         self.frame_nfe = Quadro(self.area_form, bg=FUNDO)
         self.frame_cte = Quadro(self.area_form, bg=FUNDO)
         self.frame_nfe.pack(fill="x")
         self._montar_frente_nfe(self.frame_nfe)
-        self.frame_acompanhamento = Quadro(self.area_form, bg=CARTAO)
-        self.painel_guias = PainelGuias(self.frame_acompanhamento, self)
+        self.frame_acompanhamento = Quadro(self.area_form, bg=FUNDO)
+        borda_guias = Quadro(self.frame_acompanhamento, bg=BORDA)
+        borda_guias.pack(fill="both", expand=True)
+        miolo_guias = Quadro(borda_guias, bg=CARTAO)
+        miolo_guias.pack(fill="both", expand=True, padx=1, pady=1)
+        cabecalho_guias = Quadro(miolo_guias, bg=CARTAO)
+        cabecalho_guias.pack(fill="x", padx=12, pady=(7, 5))
+        Rotulo(
+            cabecalho_guias,
+            text="Guias em acompanhamento",
+            bg=CARTAO,
+            fg=TEXTO,
+            font=(self.fonte, 9, "bold"),
+        ).pack(side="left")
+        ttkb.Button(
+            cabecalho_guias,
+            text="Fechar aba",
+            bootstyle="secondary-outline",
+            command=self._fechar_aba_monitor,
+        ).pack(side="right")
+        self._lbl_painel_guias = Rotulo(
+            cabecalho_guias,
+            text="o portal conclui e o PDF abre sozinho",
+            bg=CARTAO,
+            fg=TEXTO_SUAVE,
+            font=(self.fonte, 8),
+        )
+        self._lbl_painel_guias.pack(side="right", padx=(0, 10))
+        Quadro(miolo_guias, bg="#E7E8E9", height=1).pack(fill="x")
+        conteudo_guias = Quadro(miolo_guias, bg=CARTAO)
+        conteudo_guias.pack(fill="both", expand=True, padx=12, pady=(6, 7))
+        self.painel_guias = PainelGuias(conteudo_guias, self)
         self.painel_guias.pack(fill="both", expand=True)
         self._montar_log(moldura)
         self.var_modo.trace_add("write", lambda *_args: self._mudar_modo())
@@ -1209,6 +1240,7 @@ class AppGNRE:
         if cte == self._modo_cte and self._pagina_atual == alvo:
             if cte:
                 self._painel_cte.focar()
+            self._pintar_abas()
             return
         em_execucao = self.em_execucao or (
             self._painel_cte is not None and self._painel_cte.em_execucao
@@ -1224,41 +1256,177 @@ class AppGNRE:
 
             self._painel_cte = PainelCTe(self.frame_cte, self, DADOS_DIR)
         trocou = cte != self._modo_cte
-        self.frame_acompanhamento.pack_forget()
-        self.area_form.pack_configure(fill="x", expand=False)
         self._modo_cte = cte
-        self._pagina_atual = alvo
+        self._exibir_frente_atual()
         if cte:
-            self.frame_nfe.pack_forget()
-            self.frame_cte.pack(fill="x")
-            self._marcar_menu("Guia de CT-e")
             if trocou:
                 self._log("")
                 self._log("=== Modo CT-e (TRANSREIS) ===")
+            self._painel_cte.focar()
+        elif trocou:
+            self._log("")
+            self._log("=== Modo NF-e (ESKIMO) ===")
+        self._pintar_abas()
+
+    def _exibir_frente_atual(self) -> None:
+        self.frame_acompanhamento.pack_forget()
+        self.area_form.pack_configure(fill="x", expand=False)
+        self._aba_atual = "nova"
+        self._pagina_atual = "cte" if self._modo_cte else "nfe"
+        if self._modo_cte:
+            self.frame_nfe.pack_forget()
+            self.frame_cte.pack(fill="x")
+            self._marcar_menu("Guia de CT-e")
             self.var_status.set(
                 "Modo CT-e: informe o número, o XML ou o PDF do CT-e autorizado."
             )
-            self._painel_cte.focar()
         else:
             self.frame_cte.pack_forget()
             self.frame_nfe.pack(fill="x")
             self._marcar_menu("Nova guia")
-            if trocou:
-                self._log("")
-                self._log("=== Modo NF-e (ESKIMO) ===")
             self.var_status.set("Modo NF-e: informe o Nº da NF-e ou selecione o XML.")
 
     def _mostrar_acompanhamento(self) -> None:
+        self._abrir_aba_monitor()
+
+    def _exibir_acompanhamento(self) -> None:
         self.frame_nfe.pack_forget()
         self.frame_cte.pack_forget()
         self.area_form.pack_configure(fill="both", expand=True)
         self.frame_acompanhamento.pack(fill="both", expand=True)
+        self._aba_atual = "monitor"
         self._pagina_atual = "acompanhamento"
         self._marcar_menu("Guias em acompanhamento")
         self.var_status.set(
             "Guias em acompanhamento: o painel consulta o portal e entrega o PDF "
             "sozinho quando a guia fica pronta."
         )
+
+    # ------------------------------------------------------------ abas
+    def _montar_abas(self, pai: tk.Widget) -> None:
+        barra = Quadro(pai, bg=FUNDO)
+        # Com só "Nova guia" não há o que escolher: a barra fica oculta e só
+        # aparece quando a aba de acompanhamento é aberta.
+        self._barra_abas = barra
+        self._aba_nova = self._criar_aba(
+            barra, "Nova guia", lambda: self._selecionar_aba("nova")
+        )
+        self._aba_monitor = self._criar_aba(
+            barra,
+            "Guias em acompanhamento",
+            self._abrir_aba_monitor,
+            fechavel=True,
+        )
+        self._aba_monitor.pack_forget()
+        self._aba_monitor_aberta = False
+        self._aba_atual = "nova"
+        Rotulo(
+            barra,
+            text="Emita a GNRE a partir da NF-e ou do CT-e autorizado.",
+            bg=FUNDO,
+            fg=TEXTO_SUAVE,
+            font=(self.fonte, 8),
+        ).pack(side="right", pady=5)
+        barra.pack_forget()
+
+    def _criar_aba(
+        self, pai: tk.Widget, texto: str, comando, fechavel: bool = False
+    ) -> Quadro:
+        quadro = Quadro(
+            pai,
+            bg="#E7E8E9",
+            highlightthickness=1,
+            highlightbackground="#C9CACB",
+            cursor="hand2",
+        )
+        quadro.pack(side="left", padx=(0, 2))
+        quadro.rotulo = Rotulo(
+            quadro,
+            text=texto,
+            bg="#E7E8E9",
+            fg=TEXTO_SUAVE,
+            font=(self.fonte, 9),
+            cursor="hand2",
+        )
+        quadro.rotulo.pack(side="left", padx=(12, 12 if not fechavel else 6), pady=5)
+        for alvo in (quadro, quadro.rotulo):
+            alvo.bind("<Button-1>", lambda _evento: comando())
+        quadro.fechar = None
+        if fechavel:
+            quadro.fechar = Rotulo(
+                quadro,
+                text="×",
+                bg="#E7E8E9",
+                fg=TEXTO_SUAVE,
+                font=(self.fonte, 10),
+                cursor="hand2",
+            )
+            quadro.fechar.pack(side="left", padx=(0, 8), pady=(1, 2))
+            quadro.fechar.bind(
+                "<Button-1>", lambda _evento: self._fechar_aba_monitor()
+            )
+        return quadro
+
+    def _pintar_abas(self) -> None:
+        for nome, quadro in (("nova", self._aba_nova), ("monitor", self._aba_monitor)):
+            ativo = nome == self._aba_atual
+            fundo = CARTAO if ativo else "#E7E8E9"
+            quadro.configure(
+                bg=fundo,
+                highlightbackground=ACENTO if ativo else "#C9CACB",
+            )
+            quadro.rotulo.configure(
+                bg=fundo,
+                fg=ACENTO_ESCURO if ativo else TEXTO_SUAVE,
+                font=(self.fonte, 9, "bold") if ativo else (self.fonte, 9),
+            )
+            if quadro.fechar is not None:
+                quadro.fechar.configure(
+                    bg=fundo, fg=ACENTO_ESCURO if ativo else TEXTO_SUAVE
+                )
+
+    def _selecionar_aba(self, nome: str) -> None:
+        if nome == "monitor" and not self._aba_monitor_aberta:
+            return
+        if nome == "monitor":
+            self._exibir_acompanhamento()
+        else:
+            self._exibir_frente_atual()
+        self._pintar_abas()
+
+    def _abrir_aba_monitor(self) -> None:
+        if not self._aba_monitor_aberta:
+            self._aba_monitor_aberta = True
+            self._aba_monitor.pack(side="left", padx=(0, 2))
+            self._barra_abas.pack(fill="x", pady=(0, 6), before=self.area_form)
+        self._selecionar_aba("monitor")
+
+    def _fechar_aba_monitor(self) -> None:
+        self._aba_monitor_aberta = False
+        self._aba_monitor.pack_forget()
+        self._barra_abas.pack_forget()
+        if self._aba_atual == "monitor":
+            self._selecionar_aba("nova")
+        self._atualizar_resumo_guias()
+
+    def _atualizar_resumo_guias(self) -> None:
+        if self.painel_guias is None:
+            return
+        total = len(self.painel_guias.acompanhamentos)
+        prontas = sum(
+            1 for item in self.painel_guias.acompanhamentos.values() if item.pronta
+        )
+        if total:
+            texto = f"{total} guia(s)"
+            if prontas:
+                texto += f" · {prontas} pronta(s)"
+        else:
+            texto = "nenhuma guia no momento"
+        self._lbl_painel_guias.configure(text=texto)
+        titulo_aba = "Guias em acompanhamento"
+        if total:
+            titulo_aba += f" ({total})"
+        self._aba_monitor.rotulo.configure(text=titulo_aba)
 
     def _abrir_pasta_guias(self) -> None:
         try:
@@ -1840,7 +2008,7 @@ class AppGNRE:
         self._procurar()
 
     def _procurar(self) -> None:
-        if self._modo_cte:
+        if self._modo_cte or self._aba_atual == "monitor":
             self._mostrar_frente(False)
             if self._modo_cte:
                 return
@@ -3355,7 +3523,7 @@ class AppGNRE:
             )
 
     def _painel_guias_atualizado(self) -> None:
-        return
+        self._atualizar_resumo_guias()
 
     def _notificar_guia(self, acompanhamento: Acompanhamento) -> None:
         """Abinha que sobe do rodapé quando a guia fica pronta."""
