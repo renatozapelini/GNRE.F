@@ -144,6 +144,7 @@ class ConfigGNRE:
     senha: str
     ambiente: str = "2"
     pasta_saida: Path = Path("guias")
+    pasta_guias: Path | None = None
     arquivo_regras: Path = Path("regras_uf.json")
     timeout: int = 180
     tentativas: int = 24
@@ -156,6 +157,11 @@ class ConfigGNRE:
     schemas_dir: Path | None = None
     indice_guias: Path | None = None
     uf_autor: str = "42"
+
+    @property
+    def pasta_pdf(self) -> Path:
+        """Pasta dos PDFs das guias (separada dos XMLs de lote)."""
+        return self.pasta_guias if self.pasta_guias is not None else self.pasta_saida
 
 
 def _ler_config_bruto(caminho: Path) -> dict:
@@ -376,7 +382,10 @@ def carregar_config(
         caminho_pfx=resolver(pfx_bruto, ""),
         senha=str(senha),
         ambiente=str(bruto.get("ambiente", "2")),
-        pasta_saida=resolver(bruto.get("pasta_saida"), "guias"),
+        pasta_saida=resolver(
+            bruto.get("pasta_lotes") or bruto.get("pasta_saida"), "lotes"
+        ),
+        pasta_guias=resolver(bruto.get("pasta_guias"), "guias"),
         arquivo_regras=resolver(bruto.get("arquivo_regras"), "regras_uf.json"),
         timeout=int(bruto.get("timeout", 60)),
         tentativas=max(1, int(bruto.get("tentativas", 24))),
@@ -2506,7 +2515,7 @@ def emitir_guia(
                                 registrar_divergencias(resultado, divergencias, registrar)
                                 return resultado
                             local = gerar_pdf_guia(
-                                config.pasta_saida / f"{base}_guia.pdf",
+                                config.pasta_pdf / f"{base}_guia.pdf",
                                 guias_pagaveis(resultado.guias),
                                 recibo=recibo_anterior,
                                 municipio_nome=_municipio_emitente(dados),
@@ -2547,6 +2556,21 @@ def emitir_guia(
                     resultado.numero_recibo = recibo_anterior
                     resultado.situacao = anterior["situacao"]
                     resultado.guias = anterior["guias"]
+                    if situacao_anterior in CODIGOS_PENDENTES and entregar_ao_painel:
+                        # Recibo anterior ainda em processamento: o painel de
+                        # acompanhamento assume a consulta (sem esperar nem
+                        # reenviar lote).
+                        resultado.numero_recibo = recibo_anterior
+                        resultado.situacao = anterior["situacao"]
+                        resultado.guias = anterior["guias"]
+                        resultado.falha_origem = "portal"
+                        resultado.mensagens.append(
+                            f"PORTAL GNRE: o CT-e {dados.numero} já tem lote em "
+                            f"processamento (recibo {recibo_anterior}); o painel "
+                            "Guias em acompanhamento segue consultando e entrega o "
+                            "PDF sozinho."
+                        )
+                        return resultado
                     if situacao_anterior in CODIGOS_PENDENTES:
                         registrar(
                             f"O lote anterior segue em processamento "
@@ -2582,7 +2606,7 @@ def emitir_guia(
                             registrar_divergencias(resultado, divergencias, registrar)
                             return resultado
                         local = gerar_pdf_guia(
-                            config.pasta_saida / f"{base}_guia.pdf",
+                            config.pasta_pdf / f"{base}_guia.pdf",
                             guias_pagaveis(resultado.guias),
                             recibo=recibo_anterior,
                             municipio_nome=_municipio_emitente(dados),
@@ -2877,7 +2901,7 @@ def emitir_guia(
 
             if gerar_pdf:
                 local = gerar_pdf_guia(
-                    config.pasta_saida / f"{base}_guia.pdf",
+                    config.pasta_pdf / f"{base}_guia.pdf",
                     guias_validas,
                     recibo=resultado.numero_recibo or "",
                     municipio_nome=_municipio_emitente(dados),
@@ -3121,7 +3145,7 @@ def baixar_pdf_recibo(
 
             if pdf:
                 resultado.pdf_path = _salvar(
-                    config.pasta_saida / f"{base}_guia.pdf", pdf
+                    config.pasta_pdf / f"{base}_guia.pdf", pdf
                 )
                 registrar(f"PDF da guia gravado em {resultado.pdf_path}.")
                 if conferir:
@@ -3137,7 +3161,7 @@ def baixar_pdf_recibo(
                     resultado.avisos.append(f"Última falha: {ultima_falha}")
                 local = (
                     gerar_pdf_guia(
-                        config.pasta_saida / f"{base}_guia.pdf",
+                        config.pasta_pdf / f"{base}_guia.pdf",
                         guias_pagaveis(resultado.guias),
                         recibo=recibo,
                         municipio_nome=municipio_nome,
@@ -3168,7 +3192,7 @@ def baixar_pdf_recibo(
                 return resultado
             local = (
                 gerar_pdf_guia(
-                    config.pasta_saida / f"{base}_guia.pdf",
+                    config.pasta_pdf / f"{base}_guia.pdf",
                     guias_pagaveis(resultado.guias),
                     recibo=recibo,
                     municipio_nome=municipio_nome,

@@ -310,11 +310,27 @@ def _ler_lote(root: ET.Element, caminho: Path) -> Guia:
         mes, ano = emissao.month, emissao.year
 
     vencimento = _data(_texto(item, "dataVencimento")) or _vencimento_padrao(uf)
-    numero_cte = _texto(item, "documentoOrigem")
+    doc_no = _find(item, "documentoOrigem")
+    numero_doc = _texto(item, "documentoOrigem")
+    tipo_doc = ""
+    if doc_no is not None:
+        tipo_doc = str(doc_no.get("tipo") or "").strip()
+    if len(somente_digitos(numero_doc)) == 44:
+        chave = chave or somente_digitos(numero_doc)
+        numero_cte = ""
+    else:
+        numero_cte = numero_doc
+    detalhamento = _texto(item, "detalhamentoReceita")
+    campos_adicionais: list[tuple[str, str]] = []
+    for extra in _findall(item, "campoExtra"):
+        codigo = _texto(extra, "codigo")
+        conteudo = _texto(extra, "valor")
+        if codigo:
+            campos_adicionais.append((codigo, conteudo))
     inicio_nome = nome_municipio(municipio_codigo, emitente.uf)
     avisos = [
-        "XML de lote: o município de início não vem explicitado; foi usado o município do emitente. "
-        "Para ES, prefira o XML do CT-e."
+        "XML de lote: o município de início não vem explicitado; foi usado o "
+        "município do emitente."
     ]
 
     return Guia(
@@ -323,6 +339,9 @@ def _ler_lote(root: ET.Element, caminho: Path) -> Guia:
         emitente=emitente,
         valor=valor,
         receita=_texto(item, "receita") or "100030",
+        detalhamento=detalhamento,
+        tipo_doc_origem=tipo_doc,
+        campos_adicionais=campos_adicionais,
         chave_cte=chave,
         numero_cte=numero_cte,
         uf_ini=uf,
@@ -332,7 +351,7 @@ def _ler_lote(root: ET.Element, caminho: Path) -> Guia:
         referencia_ano=ano,
         vencimento=vencimento,
         emissao=emissao,
-        observacao=f"CT-e {chave}" if chave else f"CT-e {numero_cte}",
+        observacao=f"NF-e/CT-e {chave}" if chave else f"NF-e/CT-e {numero_cte}",
         origem="lote",
         avisos=avisos,
     )

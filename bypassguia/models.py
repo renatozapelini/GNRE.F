@@ -65,6 +65,9 @@ class Guia:
     destinatario: Participante | None = None
     remetente: Participante | None = None
     receita: str = "100030"
+    detalhamento: str = ""
+    tipo_doc_origem: str = ""
+    campos_adicionais: list[tuple[str, str]] = field(default_factory=list)
     chave_cte: str = ""
     numero_cte: str = ""
     serie_cte: str = ""
@@ -114,10 +117,12 @@ class Guia:
             digitos = somente_digitos(self.chave_cte)
             num = digitos[25:34].lstrip("0") if len(digitos) == 44 else digitos[-6:]
         num = num or "GUIA"
-        return f"Guia - {self.uf} - CTE {num}.pdf"
+        tipo = "NFE" if self.origem == "lote" else "CTE"
+        return f"Guia - {self.uf} - {tipo} {num}.pdf"
 
     def resumo(self) -> str:
+        doc = "NF-e" if self.origem == "lote" else "CT-e"
         return (
-            f"UF {self.uf} | CT-e {self.numero_cte} | "
+            f"UF {self.uf} | {doc} {self.numero_cte} | "
             f"{self.emitente.nome[:34]} | R$ {self.valor_br}"
         )

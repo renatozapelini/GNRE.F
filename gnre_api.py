@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 import xml.etree.ElementTree as ET
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -144,6 +144,7 @@ class ConfigGNRE:
     senha: str
     ambiente: str = "2"
     pasta_saida: Path = Path("guias")
+    pasta_guias: Path | None = None
     arquivo_regras: Path = Path("regras_uf.json")
     timeout: int = 180
     tentativas: int = 24
@@ -155,6 +156,11 @@ class ConfigGNRE:
     cache_horas: int = 24
     schemas_dir: Path | None = None
     indice_guias: Path | None = None
+
+    @property
+    def pasta_pdf(self) -> Path:
+        """Pasta dos PDFs das guias (separada dos XMLs de lote)."""
+        return self.pasta_guias if self.pasta_guias is not None else self.pasta_saida
 
 
 def _ler_config_bruto(caminho: Path) -> dict:
@@ -375,7 +381,10 @@ def carregar_config(
         caminho_pfx=resolver(pfx_bruto, ""),
         senha=str(senha),
         ambiente=str(bruto.get("ambiente", "2")),
-        pasta_saida=resolver(bruto.get("pasta_saida"), "guias"),
+        pasta_saida=resolver(
+            bruto.get("pasta_lotes") or bruto.get("pasta_saida"), "lotes"
+        ),
+        pasta_guias=resolver(bruto.get("pasta_guias"), "guias"),
         arquivo_regras=resolver(bruto.get("arquivo_regras"), "regras_uf.json"),
         timeout=int(bruto.get("timeout", 60)),
         tentativas=max(1, int(bruto.get("tentativas", 24))),
@@ -2373,6 +2382,7 @@ def emitir_guia(
     cert: Certificado | None = None,
     cliente: ClienteGNRE | None = None,
     aguardar_segundos: float | None = None,
+    entregar_ao_painel: bool = False,
 ) -> ResultadoEmissao:
     if config is None:
         config = carregar_config()
@@ -2674,7 +2684,7 @@ def emitir_guia(
                             registrar_divergencias(resultado, divergencias, registrar)
                             return resultado
                         local = gerar_pdf_guia(
-                            config.pasta_saida / f"{base}_guia.pdf",
+                            config.pasta_pdf / f"{base}_guia.pdf",
                             guias_pagaveis(resultado.guias),
                             recibo=recibo_anterior,
                             municipio_nome=_municipio_emitente(dados),
@@ -2712,6 +2722,21 @@ def emitir_guia(
                     return resultado
                 else:
                     situacao_anterior = anterior["situacao"]["codigo"]
+                    if situacao_anterior in CODIGOS_PENDENTES and entregar_ao_painel:
+                        # Recibo anterior ainda em processamento: o painel de
+                        # acompanhamento assume a consulta (sem esperar 120 s
+                        # nem reenviar lote).
+                        resultado.numero_recibo = recibo_anterior
+                        resultado.situacao = anterior["situacao"]
+                        resultado.guias = anterior["guias"]
+                        resultado.falha_origem = "portal"
+                        resultado.mensagens.append(
+                            f"PORTAL GNRE: a NF-e {dados.numero} já tem lote em "
+                            f"processamento (recibo {recibo_anterior}); o painel "
+                            "Guias em acompanhamento segue consultando e entrega o "
+                            "PDF sozinho."
+                        )
+                        return resultado
                     if situacao_anterior in CODIGOS_PENDENTES:
                         prazo = time.monotonic() + (120 if ambiente == "1" else 90)
                         while (
@@ -2776,7 +2801,7 @@ def emitir_guia(
                             registrar_divergencias(resultado, divergencias, registrar)
                             return resultado
                         local = gerar_pdf_guia(
-                            config.pasta_saida / f"{base}_guia.pdf",
+                            config.pasta_pdf / f"{base}_guia.pdf",
                             guias_pagaveis(resultado.guias),
                             recibo=recibo_anterior,
                             municipio_nome=_municipio_emitente(dados),
@@ -2898,6 +2923,22 @@ def emitir_guia(
                     f"({recepcao['situacao']['descricao']}); o processamento segue "
                     "normalmente."
                 )
+
+            if entregar_ao_painel and recepcao["situacao"]["codigo"] == "100":
+                # O recibo já existe: o painel de acompanhamento assume a
+                # consulta agora e o botão Emitir libera no mesmo instante.
+                resultado.sucesso = False
+                resultado.falha_origem = "portal"
+                resultado.mensagens.append(
+                    f"PORTAL GNRE: lote recebido (recibo {resultado.numero_recibo}). "
+                    "O processamento segue no painel Guias em acompanhamento, que "
+                    "entrega o PDF sozinho; você já pode emitir outra guia agora."
+                )
+                registrar(
+                    f"Recibo {resultado.numero_recibo} entregue ao painel Guias em "
+                    "acompanhamento; liberando para a próxima guia."
+                )
+                return resultado
 
             consulta = {
                 "situacao": {"codigo": "", "descricao": "aguardando processamento"},
@@ -3043,7 +3084,7 @@ def emitir_guia(
 
             if gerar_pdf:
                 local = gerar_pdf_guia(
-                    config.pasta_saida / f"{base}_guia.pdf",
+                    config.pasta_pdf / f"{base}_guia.pdf",
                     guias_validas,
                     recibo=resultado.numero_recibo or "",
                     municipio_nome=_municipio_emitente(dados),
@@ -3137,6 +3178,27 @@ def emitir_guia(
         )
 
 
+def disponibilidade_uf(
+    uf: str,
+    config: ConfigGNRE | None = None,
+    ambiente: str | None = None,
+) -> tuple[str, str] | None:
+    """Status da UF no portal; None quando o portal não informou."""
+    if config is None:
+        config = carregar_config()
+    ambiente = str(ambiente or config.ambiente)
+    if ambiente not in URLS:
+        raise ErroGNRE("Ambiente deve ser '1' (produção) ou '2' (homologação).")
+    cert = carregar_certificado(config.caminho_pfx, config.senha)
+    with ClienteGNRE(
+        cert,
+        ambiente=ambiente,
+        timeout=config.timeout,
+        verificar_ssl=config.verificar_ssl,
+    ) as cliente:
+        return cliente.disponibilidade_uf(uf)
+
+
 def baixar_pdf_recibo(
     numero_recibo: str,
     config: ConfigGNRE | None = None,
@@ -3145,8 +3207,14 @@ def baixar_pdf_recibo(
     municipio_nome: str = "",
     gerar_local: bool = True,
     cnpj_destino: str = "",
+    conferir: bool = True,
+    cliente: ClienteGNRE | None = None,
 ) -> ResultadoEmissao:
-    """Consulta um recibo já recebido e grava o PDF, sem reenviar o lote."""
+    """Consulta um recibo já recebido e grava o PDF, sem reenviar o lote.
+
+    ``cliente`` reaproveita a sessão mTLS de quem já está consultando (o painel
+    de acompanhamento), evitando um handshake novo a cada consulta.
+    """
     if config is None:
         config = carregar_config()
     ambiente = str(ambiente or config.ambiente)
@@ -3164,17 +3232,21 @@ def baixar_pdf_recibo(
     resultado.numero_recibo = recibo
     base = f"GNRE_recibo_{recibo}_{datetime.now():%Y%m%d_%H%M%S}"
     try:
-        registrar("Carregando certificado digital...")
-        cert = carregar_certificado(config.caminho_pfx, config.senha)
-        with ClienteGNRE(
-            cert,
-            ambiente=ambiente,
-            timeout=config.timeout,
-            verificar_ssl=config.verificar_ssl,
-            log=registrar,
-        ) as cliente:
+        if cliente is None:
+            registrar("Carregando certificado digital...")
+            cert = carregar_certificado(config.caminho_pfx, config.senha)
+            gerenciador = ClienteGNRE(
+                cert,
+                ambiente=ambiente,
+                timeout=config.timeout,
+                verificar_ssl=config.verificar_ssl,
+                log=registrar,
+            )
+        else:
+            gerenciador = nullcontext(cliente)
+        with gerenciador as cli:
             registrar(f"Consultando o recibo {recibo} na {NOME_AMBIENTE[ambiente]}...")
-            consulta = cliente.consultar_lote(
+            consulta = cli.consultar_lote(
                 recibo, incluir_pdf=False, timeout=min(config.timeout, 60)
             )
             resultado.situacao = consulta["situacao"]
@@ -3203,7 +3275,7 @@ def baixar_pdf_recibo(
             limite_pdf = min(config.timeout, 45)
             for tentativa in range(1, 4):
                 try:
-                    consulta_pdf = cliente.consultar_lote(
+                    consulta_pdf = cli.consultar_lote(
                         recibo, incluir_pdf=True, timeout=limite_pdf
                     )
                 except ErroGNRE as erro:
@@ -3224,17 +3296,18 @@ def baixar_pdf_recibo(
 
             if pdf:
                 resultado.pdf_path = _salvar(
-                    config.pasta_saida / f"{base}_guia.pdf", pdf
+                    config.pasta_pdf / f"{base}_guia.pdf", pdf
                 )
                 registrar(f"PDF da guia gravado em {resultado.pdf_path}.")
-                _conferir_pdf_local(
-                    resultado,
-                    base,
-                    config,
-                    municipio_nome,
-                    registrar,
-                    cnpj_destino=cnpj_destino,
-                )
+                if conferir:
+                    _conferir_pdf_local(
+                        resultado,
+                        base,
+                        config,
+                        municipio_nome,
+                        registrar,
+                        cnpj_destino=cnpj_destino,
+                    )
             else:
                 resultado.avisos.append(
                     "O portal não retornou pdfGuias nesta consulta; tente novamente "
@@ -3244,7 +3317,7 @@ def baixar_pdf_recibo(
                     resultado.avisos.append(f"Última falha: {ultima_falha}")
                 local = (
                     gerar_pdf_guia(
-                        config.pasta_saida / f"{base}_guia.pdf",
+                        config.pasta_pdf / f"{base}_guia.pdf",
                         guias_pagaveis(resultado.guias),
                         recibo=recibo,
                         municipio_nome=municipio_nome,
@@ -3277,7 +3350,7 @@ def baixar_pdf_recibo(
                 return resultado
             local = (
                 gerar_pdf_guia(
-                    config.pasta_saida / f"{base}_guia.pdf",
+                    config.pasta_pdf / f"{base}_guia.pdf",
                     guias_pagaveis(resultado.guias),
                     recibo=recibo,
                     municipio_nome=municipio_nome,

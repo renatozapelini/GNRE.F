@@ -14,16 +14,27 @@ PADRAO: dict[str, Any] = {
     "tentar_visivel_em_captcha": True,
     "exibir_somente_captcha": True,
     "navegador_fora_da_tela": True,
-    # Portais estaduais (SP/ES/PR) usam Chromium; o GR-PR abre os
-    # vue-multiselect sem os timeouts de estabilidade do Firefox.
+    # Firefox: o Chromium corrompia a máscara do CNPJ no portal nacional
+    # (decisão do usuário em 2026-12-09). "chromium" volta pelo config.
+    "navegador_robo": "firefox",
+    # Portais estaduais (SP/ES/PR): o Chromium preenche os vue-multiselect
+    # do GR-PR sem os timeouts de estabilidade do Firefox (decisão do
+    # usuário em 2026-12-09). O site nacional continua no Firefox.
     "navegador_robo_estadual": "chromium",
     # Mascara os sinais de automação do Chromium do robô (navigator.webdriver
     # e --enable-automation): o reCAPTCHA v3 do GR-PR devolvia Score (0.0)
-    # mesmo com o preenchimento correto.
+    # mesmo com o preenchimento correto (17/12/2026).
     "modo_discreto": True,
     "timeout_ms": 45000,
     "espera_portal_ms": 20000,
     "captcha_timeout_ms": 300000,
+    # Site nacional do GNRE: atende qualquer UF (fallback do WS).
+    # Ajustes de uma UF específica entram em "ufs.<UF>" e sobrepõem este bloco.
+    "portal_gnre": {
+        "url": "https://www.gnre.pe.gov.br:444/gnre/v/guia/index",
+        "receita": "100030",
+        "tipo_doc_origem": "07",
+    },
     "ufs": {
         "SP": {
             "ativo": True,
@@ -58,6 +69,15 @@ PADRAO: dict[str, Any] = {
             "menu_texto": "OUTRAS RECEITAS DO TESOURO ESTADUAL",
             "receita_codigo": "",
             "receita_texto": "TRANSPORTE",
+        },
+        "RS": {
+            "ativo": True,
+            "receita": "100030",
+            "tipo_doc_origem": "07",
+        },
+        "RJ": {
+            "ativo": True,
+            "detalhamento": "000086",
         },
     },
 }

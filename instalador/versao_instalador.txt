@@ -17,12 +17,12 @@ VSVersionInfo(
           [
             StringStruct("CompanyName", "TOTTAL GESTORA E ADMINISTRADORA"),
             StringStruct("FileDescription", "Instalador do Emissor GNRE Faturamento (programa, configuracao e atalhos)"),
-            StringStruct("FileVersion", "3.4.0.0"),
+            StringStruct("FileVersion", "3.5.0.0"),
             StringStruct("InternalName", "Instalar GNRE Faturamento"),
             StringStruct("LegalCopyright", "TOTTAL GESTORA E ADMINISTRADORA"),
             StringStruct("OriginalFilename", "Instalar GNRE Faturamento.exe"),
             StringStruct("ProductName", "Instalador - Emissor GNRE Faturamento"),
-            StringStruct("ProductVersion", "3.4.0.0"),
+            StringStruct("ProductVersion", "3.5.0.0"),
           ],
         )
       ]

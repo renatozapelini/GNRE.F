@@ -1126,6 +1126,7 @@ class PainelCTe:
         pagamento: str | None,
         ambiente: str,
     ) -> None:
+        inicio = time.monotonic()
         try:
             dados = self.dados
             if dados is None or self.arquivo_lido != str(Path(caminho).resolve()):
@@ -1153,12 +1154,19 @@ class PainelCTe:
                     uf_favorecida=uf,
                     data_vencimento=vencimento,
                     data_pagamento=pagamento,
+                    aguardar_segundos=30,
+                    entregar_ao_painel=bool(emitir),
                     log=lambda mensagem: self.fila.put(("log", mensagem)),
                     ao_receber=lambda recibo: self.fila.put(("recibo", recibo)),
                 )
         except Exception as erro:
             self.fila.put(("erro", f"{type(erro).__name__}: {erro}"))
         else:
+            if ambiente == "1" and emitir:
+                resultado = self.app._tentar_site_em_falha(
+                    caminho, dados, resultado, origem="cte"
+                )
+            setattr(resultado, "_inicio_emissao", inicio)
             self.fila.put(("fim", resultado))
 
     def _emitir_lote(self, caminhos: list[str]) -> None:
@@ -1282,6 +1290,7 @@ class PainelCTe:
                         ("log", f"=== CT-e {indice}/{total}: {Path(caminho).name} ===")
                     )
                     self.fila.put(("lote_etapa", (indice, total)))
+                    inicio_item = time.monotonic()
                     try:
                         resultado = emitir_guia(
                             caminho,
@@ -1293,6 +1302,8 @@ class PainelCTe:
                             uf_favorecida=uf,
                             data_vencimento=vencimento,
                             data_pagamento=pagamento,
+                            aguardar_segundos=30,
+                            entregar_ao_painel=True,
                             log=lambda mensagem: self.fila.put(("log", mensagem)),
                             ao_receber=lambda recibo, i=indice: self.fila.put(
                                 ("recibo_lote", (i, total, recibo))
@@ -1300,6 +1311,14 @@ class PainelCTe:
                             cert=certificado,
                             cliente=cliente,
                         )
+                        if ambiente == "1":
+                            resultado = self.app._tentar_site_em_falha(
+                                caminho,
+                                lidos.get(caminho),
+                                resultado,
+                                origem="cte",
+                            )
+                        setattr(resultado, "_inicio_emissao", inicio_item)
                         item["resultado"] = resultado
                         self._classificar_item(item, resultado)
                     except Exception as erro:
@@ -1388,6 +1407,20 @@ class PainelCTe:
             self.fila.put(("log", f"ERRO: guia {item['numero']} — UF indisponível."))
             return
         if resultado.numero_recibo:
+            codigo_lote = str((resultado.situacao or {}).get("codigo") or "")
+            if codigo_lote in {"402", "403"}:
+                item["tipo"] = "falha"
+                item["mensagem"] = (
+                    " ".join(resultado.mensagens) or "Guia rejeitada pelo portal."
+                )
+                self.fila.put(
+                    (
+                        "log",
+                        f"ERRO: guia {item['numero']} não emitida — rejeitada pelo "
+                        f"portal (recibo {resultado.numero_recibo}).",
+                    )
+                )
+                return
             item["tipo"] = "pendente"
             item["mensagem"] = f"recibo {resultado.numero_recibo}"
             self.fila.put(
@@ -1425,7 +1458,11 @@ class PainelCTe:
         return "\n".join(linhas)
 
     def _pasta_guias(self) -> Path:
-        pasta = Path(self.config.pasta_saida) if self.config else self.dados_dir / "guias"
+        pasta = (
+            Path(self.config.pasta_pdf)
+            if self.config
+            else self.dados_dir / "guias"
+        )
         if not pasta.is_absolute():
             pasta = self.dados_dir / pasta
         pasta.mkdir(parents=True, exist_ok=True)
@@ -1540,10 +1577,7 @@ class PainelCTe:
     def _salvar_pdfs_do_lote(self, itens: list[dict]) -> None:
         total = len(itens)
         plural = "s" if total > 1 else ""
-        inicial = Path(self.config.pasta_saida) if self.config else self.dados_dir / "guias"
-        if not inicial.is_absolute():
-            inicial = self.dados_dir / inicial
-        inicial.mkdir(parents=True, exist_ok=True)
+        inicial = self._pasta_guias()
         pasta = filedialog.askdirectory(
             parent=self.root,
             title=f"Salvar {'as' if plural else 'a'} guia{plural} em PDF",
@@ -1973,31 +2007,143 @@ class PainelCTe:
             messagebox.showwarning(
                 "GNRE não emitida — UF indisponível", "\n".join(detalhe)
             )
-        elif resultado.numero_recibo and resultado.situacao:
+        elif (
+            resultado.numero_recibo
+            and resultado.situacao
+            and str(resultado.situacao.get("codigo") or "") in {"402", "403"}
+        ):
+            codigo_rejeicao = str(resultado.situacao.get("codigo") or "")
             self._status(
-                f"Lote recebido — recibo {resultado.numero_recibo}. Ainda em processamento."
+                f"Guia não emitida — portal/UF rejeitou (recibo {resultado.numero_recibo})."
             )
-            detalhe = list(resultado.mensagens) or [
-                "O portal não confirmou o processamento dentro do tempo."
+            detalhe = [
+                "Origem: PORTAL/UF — a guia foi rejeitada no processamento; "
+                "não é problema de certificado."
             ]
-            detalhe.append(f"Recibo do lote: {resultado.numero_recibo}.")
-            detalhe.append(
-                "Clique de novo em 'Emitir guia' com o mesmo CT-e para "
-                "consultar o recibo e baixar a guia — o lote não é reenviado."
+            detalhe += list(resultado.mensagens) or ["O portal não emitiu a guia."]
+            detalhe.append(f"\nRecibo do lote: {resultado.numero_recibo}.")
+            if codigo_rejeicao == "403":
+                self._log(
+                    f">>> O portal rejeitou o lote (403, recibo {resultado.numero_recibo}). "
+                    "O painel Guias em acompanhamento segue o recibo por até 4 horas "
+                    "e emite pelo site do GNRE agora."
+                )
+                self._acompanhar_recibo(resultado)
+                detalhe.append(
+                    "O app segue acompanhando esse recibo por até 4 horas e emite "
+                    "pelo site do GNRE agora, entregando o PDF sozinho. Se o erro "
+                    "persistir, peça a liberação do lote ao portal."
+                )
+            else:
+                detalhe.append(
+                    "Esse recibo não gerou guia válida: não há guia para pagar nem para "
+                    "baixar. Se os dados estiverem corretos, pode ser instabilidade do "
+                    "portal — tente de novo mais tarde."
+                )
+            messagebox.showerror(
+                "Guia não emitida — portal/UF rejeitou", "\n".join(detalhe)
             )
-            messagebox.showwarning("Lote recebido — aguardando o portal", "\n".join(detalhe))
+        elif (
+            resultado.numero_recibo
+            and resultado.situacao
+            and str(resultado.situacao.get("codigo") or "") in {"100", "400", "401"}
+        ):
+            recibo = resultado.numero_recibo
+            self._status(
+                f"Lote recebido — recibo {recibo}. Acompanhe em Guias em acompanhamento."
+            )
+            self._log(
+                f">>> Lote recebido (recibo {recibo}) e ainda em processamento. "
+                "O painel Guias em acompanhamento segue o portal e entrega o PDF "
+                "sozinho; você já pode emitir outra guia agora."
+            )
+            self._acompanhar_recibo(resultado)
+        elif (
+            resultado.numero_recibo
+            and resultado.situacao
+            and str(resultado.situacao.get("codigo") or "") == "404"
+        ):
+            recibo = resultado.numero_recibo
+            self._status(
+                f"Lote com erro no portal (recibo {recibo}). Emitindo pelo site do GNRE..."
+            )
+            self._log(
+                f">>> O portal manteve o recibo {recibo} com erro de processamento "
+                "(404 — é do portal, não do certificado). Nenhuma guia foi gerada "
+                "ainda; o painel Guias em acompanhamento emite pelo site do GNRE "
+                "agora e entrega o PDF sozinho."
+            )
+            self._acompanhar_recibo(resultado)
+            detalhe = list(resultado.mensagens) or [
+                "O portal não processou o lote (404)."
+            ]
+            detalhe.append(f"\nRecibo do lote: {recibo}.")
+            detalhe.append(
+                "Nenhuma guia foi gerada ainda. O app segue no painel Guias em "
+                "acompanhamento: emite pelo site do GNRE agora e entrega o PDF "
+                "sozinho. Se o site também não liberar, peça a liberação desse "
+                "lote ao portal GNRE."
+            )
+            messagebox.showwarning("GNRE — lote com erro no portal", "\n".join(detalhe))
+        elif resultado.numero_recibo and not (resultado.situacao or {}).get("codigo"):
+            # Portal sem resposta (host HTML/fora): nenhum lote foi reenviado,
+            # mas o recibo existe — o painel tenta de novo sozinho.
+            recibo = resultado.numero_recibo
+            self._status(
+                f"Portal sem resposta — recibo {recibo} em acompanhamento."
+            )
+            self._log(
+                f">>> O portal não respondeu sobre o recibo {recibo}; nada foi "
+                "reenviado. O painel Guias em acompanhamento tenta de novo "
+                "sozinho e entrega o PDF quando o portal voltar."
+            )
+            self._acompanhar_recibo(resultado)
+        elif resultado.ambiente == "portal":
+            self._status("O portal estadual não concluiu a emissão.")
+            detalhe = list(resultado.mensagens) or ["Falha não detalhada no portal."]
+            mensagem = "\n".join(detalhe)
+            complemento = (
+                "\n\nO navegador do robô está visível e aguarda a resolução "
+                "do captcha até o tempo limite."
+                if getattr(self.app, "_portal_visivel", False)
+                else "\n\nO navegador do robô é oculto por padrão; se o portal pedir "
+                "captcha, ele abre sozinho só com o quadro do desafio para você "
+                "resolver."
+            )
+            messagebox.showerror(
+                "Emissão pelo portal estadual", mensagem + complemento
+            )
         else:
             self._status("Falha na emissão. Veja o andamento.")
             detalhe = list(resultado.mensagens) or ["Falha não detalhada."]
+            origem = resultado.falha_origem
+            rotulos = {
+                "portal": (
+                    "PORTAL GNRE — instabilidade ou erro de processamento do portal "
+                    "(não é o certificado)"
+                ),
+                "certificado": (
+                    "CERTIFICADO — recibo de outro certificado ou certificado sem "
+                    "habilitação"
+                ),
+                "dados": "DADOS DO CT-E/UF — confira os dados do CT-e e as regras da UF",
+            }
+            titulo = {
+                "portal": "Falha na GNRE — portal",
+                "certificado": "Falha na GNRE — certificado",
+                "dados": "Falha na GNRE — dados",
+            }.get(origem, "Falha na GNRE")
+            if origem in rotulos:
+                detalhe.insert(0, f"Origem: {rotulos[origem]}.\n")
             if resultado.numero_recibo:
                 detalhe.append(
                     f"O lote já foi recebido pelo portal (recibo {resultado.numero_recibo}). "
-                    "Clique de novo em 'Emitir guia' com o mesmo CT-e para "
-                    "consultar esse recibo antes de reenviar."
+                    "O app segue acompanhando o recibo no painel Guias em acompanhamento."
                 )
-            titulo = (
-                "Falha no portal estadual" if via_portal else "Falha na GNRE"
-            )
+                if origem == "portal":
+                    # Falha do portal com recibo existente: nada a reenviar agora;
+                    # o painel consulta sozinho e entrega o PDF quando liberar.
+                    self._acompanhar_recibo(resultado)
             messagebox.showerror(titulo, "\n".join(detalhe))
 
         self.em_execucao = False
@@ -2065,9 +2211,11 @@ class PainelCTe:
             linhas.append("Ainda em processamento no portal:")
             for item in pendentes:
                 linhas.append(f"- CT-e {item['numero']}: {item['mensagem']}")
+                if item.get("resultado") is not None:
+                    self._acompanhar_recibo(item["resultado"])
             linhas.append(
-                "Reenvie o mesmo lote depois: os CT-es já emitidos são apenas "
-                "consultados, sem novo envio."
+                "O painel Guias em acompanhamento segue esses recibos sozinho e "
+                "salva/abre o PDF automaticamente quando o portal concluir."
             )
         if indisponiveis:
             linhas.append("")
@@ -2116,6 +2264,61 @@ class PainelCTe:
                 f"Lote concluído: {len(com_pdf)} guia{plural_pdf} com PDF."
             )
             messagebox.showinfo("Lote concluído", detalhe)
+
+    def _acompanhar_recibo(self, resultado: ResultadoEmissao) -> None:
+        self.app._acompanhar_recibo(resultado, origem="cte", host=self)
+
+    # interface do host para o acompanhamento
+
+    def _ac_config(self):
+        return self.config
+
+    def _ac_config_path(self) -> Path:
+        return self.dados_dir / "config.json"
+
+    def _ac_caminho_site(self, resultado, origem: str = "cte") -> str:
+        if resultado is None:
+            return ""
+        dados = getattr(resultado, "dados", None) or self.dados
+        caminho = getattr(dados, "caminho", "") if dados is not None else ""
+        if caminho and Path(str(caminho)).exists():
+            return str(caminho)
+        lote = getattr(resultado, "lote_path", None)
+        if lote and Path(str(lote)).exists():
+            return str(lote)
+        local = getattr(self, "arquivo_lido", "") or ""
+        if local and Path(str(local)).exists():
+            return str(local)
+        return ""
+
+    def _ac_emitir_pelo_site(self, origem, caminho, dados=None, **kwargs):
+        return self.app._emitir_pelo_site(
+            caminho, dados=dados, origem=origem, **kwargs
+        )
+
+    def _ac_entregar_pdf(self, resultado):
+        return self._entregar_pdf(resultado)
+
+    def _ac_retomar_pdf(self, resultado) -> None:
+        self._retomar_pdf(resultado, silencioso=True)
+
+    def _ac_abrir_pdf(self, caminho) -> None:
+        self._abrir_pdf(caminho)
+
+    def _ac_status(self, texto: str) -> None:
+        self._status(texto)
+
+    def _ac_log(self, mensagem: str) -> None:
+        self._log(mensagem)
+
+    def _ac_notificar_guia(self, acompanhamento) -> None:
+        self.app._notificar_guia(acompanhamento)
+
+    def _ac_notificar_duplicada(self, rotulo, recibo, numeros) -> None:
+        self.app._notificar_duplicada(rotulo, recibo, numeros)
+
+    def _ac_pdf_do_historico(self, origem: str, chave: str):
+        return None
 
     def _finalizar_erro(self, mensagem: str) -> None:
         self._log(f"ERRO: {mensagem}")

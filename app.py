@@ -28,7 +28,9 @@ from gnre_api import (
     baixar_pdf_recibo,
     carregar_config,
     detalhes_do_recibo,
+    disponibilidade_uf,
     emitir_guia,
+    ler_indice_guias,
     numero_do_documento,
     resolver_contribuinte,
     salvar_certificado_config,
@@ -42,6 +44,13 @@ try:
     import portal_guia
 except Exception:  # o app GNRE continua funcionando sem o módulo de portais
     portal_guia = None
+
+try:
+    import portal_site
+except Exception:  # robô do site nacional do GNRE (fallback do WS)
+    portal_site = None
+
+from acompanhamento import Acompanhamento, PainelGuias
 
 if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).resolve().parent
@@ -153,7 +162,8 @@ PERIGO = "#B3261E"
 # Campos de caminho do config.json; todos ficam relativos à pasta ConfGNRE.
 CAMPOS_ARQUIVO = {
     "pfx_path": "ESKIMO.pfx",
-    "pasta_saida": "guias",
+    "pasta_lotes": "lotes",
+    "pasta_guias": "guias",
     "arquivo_regras": "regras_uf.json",
     "cache_config": "cache",
     "schemas_dir": "schemas_gnre",
@@ -176,6 +186,8 @@ def _config_inicial() -> dict:
 
 
 def _trazer_para_dados(bruto: dict, config_antigo: Path) -> dict:
+    if not bruto.get("pasta_guias") and bruto.get("pasta_saida"):
+        bruto["pasta_guias"] = bruto["pasta_saida"]
     for chave, padrao in CAMPOS_ARQUIVO.items():
         valor = str(bruto.get(chave) or "").strip()
         if not valor:
@@ -198,6 +210,57 @@ def _trazer_para_dados(bruto: dict, config_antigo: Path) -> dict:
     return bruto
 
 
+def _resolver_pasta_dados(valor: object, padrao: str) -> Path:
+    texto = str(valor or "").strip() or padrao
+    pasta = Path(texto)
+    if not pasta.is_absolute():
+        pasta = DADOS_DIR / pasta
+    return pasta
+
+
+def _migrar_pastas() -> None:
+    """Separa a pasta dos XMLs de lote da pasta escolhida para os PDFs."""
+    try:
+        bruto = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(bruto, dict):
+        return
+    mudou = False
+    tem_lotes = str(bruto.get("pasta_lotes") or "").strip()
+    tem_guias = str(bruto.get("pasta_guias") or "").strip()
+    antiga = str(bruto.get("pasta_saida") or "").strip()
+    if not tem_guias:
+        bruto["pasta_guias"] = antiga or "guias"
+        tem_guias = bruto["pasta_guias"]
+        mudou = True
+    guias = _resolver_pasta_dados(tem_guias, "guias")
+    if not tem_lotes:
+        # Novos lotes passam a ser gravados em pasta própria; os arquivos
+        # antigos continuam onde o usuário os deixou.
+        bruto["pasta_lotes"] = "lotes"
+        mudou = True
+    lotes = _resolver_pasta_dados(bruto.get("pasta_lotes"), "lotes")
+    if guias.resolve() == lotes.resolve():
+        # As duas pastas não podem ser a mesma: a guia sai da pasta de lotes.
+        if lotes.name.lower() == "lotes":
+            bruto["pasta_guias"] = "guias"
+            guias = _resolver_pasta_dados("guias", "guias")
+            if guias.resolve() == lotes.resolve():
+                bruto["pasta_lotes"] = "lotes_xml"
+        else:
+            bruto["pasta_lotes"] = "lotes"
+        mudou = True
+    if mudou:
+        try:
+            CONFIG_PATH.write_text(
+                json.dumps(bruto, ensure_ascii=False, indent=4) + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+
 def _preparar_dados() -> None:
     """Garante a pasta ConfGNRE com config, regras e schemas, migrando o layout antigo."""
     DADOS_DIR.mkdir(parents=True, exist_ok=True)
@@ -216,6 +279,7 @@ def _preparar_dados() -> None:
             json.dumps(bruto or _config_inicial(), ensure_ascii=False, indent=4) + "\n",
             encoding="utf-8",
         )
+    _migrar_pastas()
     for nome in ("regras_uf.json", "regras_cte.json", "schemas_gnre"):
         origem = RECURSOS / nome
         destino = DADOS_DIR / nome
@@ -322,6 +386,13 @@ def _tema_erp(estilo: "ttkb.Style") -> None:
 class AppGNRE:
     def __init__(self, root: tk.Tk):
         self.root = root
+        # Pastas de trabalho do robô dos portais estaduais antes de qualquer uso.
+        try:
+            import portal_cte as _portal_cte
+
+            _portal_cte.configurar(DADOS_DIR)
+        except Exception:
+            pass
 
         self.config: ConfigGNRE | None = None
         self.certificado = None
@@ -342,6 +413,12 @@ class AppGNRE:
         self._modo_cte = False
         self._painel_cte = None
         self._itens_menu: dict[str, object] = {}
+        self._pagina_atual = "nfe"
+        self.painel_guias = None
+        self._site_em_curso: dict[str, float] = {}
+        self._site_em_curso_lock = threading.Lock()
+        self._uf_diagnostico: dict[str, tuple[float, tuple[str, str] | None]] = {}
+        self._uf_diagnostico_lock = threading.Lock()
 
         self.var_arquivo = tk.StringVar()
         self.var_modo = tk.StringVar(value="unica")
@@ -395,6 +472,9 @@ class AppGNRE:
         self.frame_cte = Quadro(self.area_form, bg=FUNDO)
         self.frame_nfe.pack(fill="x")
         self._montar_frente_nfe(self.frame_nfe)
+        self.frame_acompanhamento = Quadro(self.area_form, bg=CARTAO)
+        self.painel_guias = PainelGuias(self.frame_acompanhamento, self)
+        self.painel_guias.pack(fill="both", expand=True)
         self._montar_log(moldura)
         self.var_modo.trace_add("write", lambda *_args: self._mudar_modo())
         self.root.bind("<Control-o>", lambda _evento: self._procurar())
@@ -953,6 +1033,9 @@ class AppGNRE:
         self._item_lateral(conteudo, "Nova guia", self._focar_nfe, ativo=True)
         self._item_lateral(conteudo, "Lote de XMLs", self._abrir_lote)
         self._item_lateral(conteudo, "Guia de CT-e", self._abrir_cte)
+        self._item_lateral(
+            conteudo, "Guias em acompanhamento", self._mostrar_acompanhamento
+        )
 
         self._grupo_lateral(conteudo, "SISTEMA")
         self._item_lateral(
@@ -960,6 +1043,9 @@ class AppGNRE:
         )
         self._item_lateral(conteudo, "Conta do Edocs", self._configurar_edocs)
         self._item_lateral(conteudo, "Pasta das guias", self._abrir_pasta_guias)
+        self._item_lateral(
+            conteudo, "Escolher pasta das guias", self._escolher_pasta_guias
+        )
         self._item_lateral(conteudo, "Pasta de configuração", self._abrir_pasta_config)
         self._item_lateral(conteudo, "Verificar atualização", self._verificar_atualizacao)
         if portal_guia is not None:
@@ -1119,14 +1205,15 @@ class AppGNRE:
         self._mostrar_frente(True)
 
     def _mostrar_frente(self, cte: bool) -> None:
-        if cte == self._modo_cte:
+        alvo = "cte" if cte else "nfe"
+        if cte == self._modo_cte and self._pagina_atual == alvo:
             if cte:
                 self._painel_cte.focar()
             return
         em_execucao = self.em_execucao or (
             self._painel_cte is not None and self._painel_cte.em_execucao
         )
-        if em_execucao:
+        if em_execucao and cte != self._modo_cte:
             messagebox.showinfo(
                 "Emissão em andamento",
                 "Aguarde a emissão atual terminar antes de trocar entre NF-e e CT-e.",
@@ -1136,13 +1223,18 @@ class AppGNRE:
             from cte_painel import PainelCTe
 
             self._painel_cte = PainelCTe(self.frame_cte, self, DADOS_DIR)
+        trocou = cte != self._modo_cte
+        self.frame_acompanhamento.pack_forget()
+        self.area_form.pack_configure(fill="x", expand=False)
         self._modo_cte = cte
+        self._pagina_atual = alvo
         if cte:
             self.frame_nfe.pack_forget()
             self.frame_cte.pack(fill="x")
             self._marcar_menu("Guia de CT-e")
-            self._log("")
-            self._log("=== Modo CT-e (TRANSREIS) ===")
+            if trocou:
+                self._log("")
+                self._log("=== Modo CT-e (TRANSREIS) ===")
             self.var_status.set(
                 "Modo CT-e: informe o número, o XML ou o PDF do CT-e autorizado."
             )
@@ -1151,19 +1243,91 @@ class AppGNRE:
             self.frame_cte.pack_forget()
             self.frame_nfe.pack(fill="x")
             self._marcar_menu("Nova guia")
-            self._log("")
-            self._log("=== Modo NF-e (ESKIMO) ===")
+            if trocou:
+                self._log("")
+                self._log("=== Modo NF-e (ESKIMO) ===")
             self.var_status.set("Modo NF-e: informe o Nº da NF-e ou selecione o XML.")
 
+    def _mostrar_acompanhamento(self) -> None:
+        self.frame_nfe.pack_forget()
+        self.frame_cte.pack_forget()
+        self.area_form.pack_configure(fill="both", expand=True)
+        self.frame_acompanhamento.pack(fill="both", expand=True)
+        self._pagina_atual = "acompanhamento"
+        self._marcar_menu("Guias em acompanhamento")
+        self.var_status.set(
+            "Guias em acompanhamento: o painel consulta o portal e entrega o PDF "
+            "sozinho quando a guia fica pronta."
+        )
+
     def _abrir_pasta_guias(self) -> None:
-        pasta = Path(self.config.pasta_saida) if self.config else DADOS_DIR / "guias"
-        if not pasta.is_absolute():
-            pasta = DADOS_DIR / pasta
         try:
-            pasta.mkdir(parents=True, exist_ok=True)
+            pasta = self._pasta_guias()
             os.startfile(str(pasta))
         except OSError as erro:
             messagebox.showerror("Erro", f"Não foi possível abrir a pasta: {erro}")
+
+    def _escolher_pasta_guias(self) -> None:
+        em_execucao = self.em_execucao or (
+            self._painel_cte is not None and self._painel_cte.em_execucao
+        )
+        if em_execucao:
+            messagebox.showinfo(
+                "Emissão em andamento",
+                "Aguarde a emissão atual terminar antes de trocar a pasta das guias.",
+            )
+            return
+        atual = self._pasta_guias()
+        escolhida = filedialog.askdirectory(
+            parent=self.root,
+            title="Escolher onde salvar os PDFs das guias",
+            initialdir=str(atual),
+            mustexist=True,
+        )
+        if not escolhida:
+            return
+        nova = Path(escolhida).resolve()
+        lotes = self._pasta_lotes().resolve()
+        if nova == lotes:
+            messagebox.showwarning(
+                "Escolher pasta das guias",
+                "A pasta das guias não pode ser a mesma dos XMLs de lote "
+                f"({lotes}).\n\nEscolha outra pasta para os PDFs.",
+            )
+            return
+        try:
+            nova.mkdir(parents=True, exist_ok=True)
+        except OSError as erro:
+            messagebox.showerror(
+                "Escolher pasta das guias",
+                f"Não foi possível usar a pasta: {erro}",
+            )
+            return
+        try:
+            bruto = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if not isinstance(bruto, dict):
+                bruto = {}
+        except (OSError, ValueError):
+            bruto = {}
+        bruto["pasta_guias"] = str(nova)
+        try:
+            CONFIG_PATH.write_text(
+                json.dumps(bruto, ensure_ascii=False, indent=4) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as erro:
+            messagebox.showerror(
+                "Escolher pasta das guias",
+                f"Não foi possível gravar a configuração: {erro}",
+            )
+            return
+        if self.config is not None:
+            self.config.pasta_guias = nova
+        painel = self._painel_cte
+        if painel is not None and painel.config is not None:
+            painel.config.pasta_guias = nova
+        self._log(f"Pasta das guias alterada para: {nova}")
+        self.var_status.set(f"Pasta das guias: {nova}")
 
     def _abrir_pasta_config(self) -> None:
         try:
@@ -1317,36 +1481,53 @@ class AppGNRE:
         self.var_status.set(f"Navegador do portal: {estado}.")
 
     def _instalar_navegador_portal(self) -> None:
-        if portal_guia is None:
-            messagebox.showerror("Portal", "O módulo dos portais estaduais não está disponível.")
-            return
         try:
             from portal_go import instalar_navegador, navegador_instalado
         except Exception as erro:
             messagebox.showerror("Portal", f"O robô do portal não está disponível: {erro}")
             return
+        try:
+            from bypassguia.navegador import (
+                firefox_oficial,
+                instalado as bypass_instalado,
+                instalar as bypass_instalar,
+            )
+        except Exception:
+            bypass_instalado = None
+            bypass_instalar = None
+            firefox_oficial = None
 
-        if navegador_instalado():
+        chrom_ok = navegador_instalado()
+        fox_ok = bool(
+            firefox_oficial() if firefox_oficial is not None else False
+        ) or (bypass_instalado("firefox") if bypass_instalado is not None else False)
+        if chrom_ok and (fox_ok or bypass_instalar is None):
             messagebox.showinfo(
                 "Navegador do portal",
-                "O navegador usado nos portais estaduais (GO, SP, ES e PR) já está "
-                "instalado nesta máquina.",
+                "Os navegadores do robô já estão instalados nesta máquina "
+                "(portais estaduais e site nacional do GNRE).",
             )
             return
         if not messagebox.askyesno(
             "Navegador do portal",
-            "Baixar agora o navegador usado pelas guias dos portais estaduais "
-            "(GO, SP, ES e PR)?\n\n"
-            "É feito uma única vez por máquina (cerca de 170 MB).",
+            "Baixar agora os navegadores do robô (portais estaduais GO, SP, ES e PR "
+            "e site nacional do GNRE)?\n\n"
+            "É feito uma única vez por máquina.",
         ):
             return
-        self._log("Portal estadual: baixando o navegador...")
+        self._log("Portal: baixando o navegador do robô...")
 
         def _baixar() -> None:
             try:
-                instalar_navegador(
-                    lambda mensagem: self.fila.put(("log", mensagem))
-                )
+                if not chrom_ok:
+                    instalar_navegador(
+                        lambda mensagem: self.fila.put(("log", mensagem))
+                    )
+                if not fox_ok and bypass_instalar is not None:
+                    bypass_instalar(
+                        "firefox",
+                        log=lambda mensagem: self.fila.put(("log", mensagem)),
+                    )
             except Exception as erro:
                 self.fila.put(("log", f"ERRO: {erro}"))
 
@@ -1977,6 +2158,7 @@ class AppGNRE:
         pagamento: str | None,
         ambiente: str,
     ) -> None:
+        inicio = time.monotonic()
         try:
             dados = self.dados
             if dados is None or self.arquivo_lido != str(Path(caminho).resolve()):
@@ -2009,12 +2191,19 @@ class AppGNRE:
                     uf_favorecida=uf,
                     data_vencimento=vencimento,
                     data_pagamento=pagamento,
+                    aguardar_segundos=30,
+                    entregar_ao_painel=bool(emitir),
                     log=lambda mensagem: self.fila.put(("log", mensagem)),
                     ao_receber=lambda recibo: self.fila.put(("recibo", recibo)),
                 )
         except Exception as erro:
             self.fila.put(("erro", f"{type(erro).__name__}: {erro}"))
         else:
+            if ambiente == "1" and emitir:
+                resultado = self._tentar_site_em_falha(
+                    caminho, dados, resultado, origem="nfe"
+                )
+            setattr(resultado, "_inicio_emissao", inicio)
             self.fila.put(("fim", resultado))
 
     def _emitir_lote(self, caminhos: list[str]) -> None:
@@ -2107,6 +2296,7 @@ class AppGNRE:
                             dados=lidos.get(caminho),
                             log=lambda mensagem: self.fila.put(("log", mensagem)),
                             visivel=self._portal_visivel,
+                            saida_dir=self._pasta_guias(),
                         )
                         item["resultado"] = resultado
                         self._classificar_item(item, resultado)
@@ -2146,6 +2336,7 @@ class AppGNRE:
                         ("log", f"=== NF-e {indice}/{total}: {Path(caminho).name} ===")
                     )
                     self.fila.put(("lote_etapa", (indice, total)))
+                    inicio_item = time.monotonic()
                     try:
                         resultado = emitir_guia(
                             caminho,
@@ -2157,6 +2348,8 @@ class AppGNRE:
                             uf_favorecida=uf,
                             data_vencimento=vencimento,
                             data_pagamento=pagamento,
+                            aguardar_segundos=30,
+                            entregar_ao_painel=True,
                             log=lambda mensagem: self.fila.put(("log", mensagem)),
                             ao_receber=lambda recibo, i=indice: self.fila.put(
                                 ("recibo_lote", (i, total, recibo))
@@ -2164,6 +2357,14 @@ class AppGNRE:
                             cert=certificado,
                             cliente=cliente,
                         )
+                        if ambiente == "1":
+                            resultado = self._tentar_site_em_falha(
+                                caminho,
+                                lidos.get(caminho),
+                                resultado,
+                                origem="nfe",
+                            )
+                        setattr(resultado, "_inicio_emissao", inicio_item)
                         item["resultado"] = resultado
                         self._classificar_item(item, resultado)
                     except Exception as erro:
@@ -2221,6 +2422,20 @@ class AppGNRE:
             self.fila.put(("log", f"ERRO: guia {item['numero']} — UF indisponível."))
             return
         if resultado.numero_recibo:
+            codigo_lote = str((resultado.situacao or {}).get("codigo") or "")
+            if codigo_lote in {"402", "403"}:
+                item["tipo"] = "falha"
+                item["mensagem"] = (
+                    " ".join(resultado.mensagens) or "Guia rejeitada pelo portal."
+                )
+                self.fila.put(
+                    (
+                        "log",
+                        f"ERRO: guia {item['numero']} não emitida — rejeitada pelo "
+                        f"portal (recibo {resultado.numero_recibo}).",
+                    )
+                )
+                return
             item["tipo"] = "pendente"
             item["mensagem"] = f"recibo {resultado.numero_recibo}"
             self.fila.put(
@@ -2259,10 +2474,7 @@ class AppGNRE:
     def _salvar_pdfs_do_lote(self, itens: list[dict]) -> None:
         total = len(itens)
         plural = "s" if total > 1 else ""
-        inicial = Path(self.config.pasta_saida) if self.config else DADOS_DIR / "guias"
-        if not inicial.is_absolute():
-            inicial = DADOS_DIR / inicial
-        inicial.mkdir(parents=True, exist_ok=True)
+        inicial = self._pasta_guias()
         pasta = filedialog.askdirectory(
             parent=self.root,
             title=f"Salvar {'as' if plural else 'a'} guia{plural} em PDF",
@@ -2445,19 +2657,97 @@ class AppGNRE:
             messagebox.showwarning(
                 "GNRE não emitida — UF indisponível", "\n".join(detalhe)
             )
-        elif resultado.numero_recibo and resultado.situacao:
+        elif (
+            resultado.numero_recibo
+            and resultado.situacao
+            and str(resultado.situacao.get("codigo") or "") in {"402", "403"}
+        ):
+            codigo_rejeicao = str(resultado.situacao.get("codigo") or "")
             self.var_status.set(
-                f"Lote recebido — recibo {resultado.numero_recibo}. Ainda em processamento."
+                f"Guia não emitida — portal/UF rejeitou (recibo {resultado.numero_recibo})."
             )
-            detalhe = list(resultado.mensagens) or [
-                "O portal não confirmou o processamento dentro do tempo."
+            detalhe = [
+                "Origem: PORTAL/UF — a guia foi rejeitada no processamento; "
+                "não é problema de certificado."
             ]
-            detalhe.append(f"Recibo do lote: {resultado.numero_recibo}.")
-            detalhe.append(
-                "Clique de novo em 'Emitir guia' com a mesma NF-e para "
-                "consultar o recibo e baixar a guia — o lote não é reenviado."
+            detalhe += list(resultado.mensagens) or ["O portal não emitiu a guia."]
+            detalhe.append(f"\nRecibo do lote: {resultado.numero_recibo}.")
+            if codigo_rejeicao == "403":
+                self._log(
+                    f">>> O portal rejeitou o lote (403, recibo {resultado.numero_recibo}). "
+                    "O painel Guias em acompanhamento segue o recibo por até 4 horas "
+                    "e emite pelo site do GNRE agora."
+                )
+                self._acompanhar_recibo(resultado)
+                detalhe.append(
+                    "O app segue acompanhando esse recibo por até 4 horas e emite "
+                    "pelo site do GNRE agora, entregando o PDF sozinho. Se o erro "
+                    "persistir, peça a liberação do lote ao portal."
+                )
+            else:
+                detalhe.append(
+                    "Esse recibo não gerou guia válida: não há guia para pagar nem para "
+                    "baixar. Se os dados estiverem corretos, pode ser instabilidade do "
+                    "portal — tente de novo mais tarde."
+                )
+            messagebox.showerror(
+                "Guia não emitida — portal/UF rejeitou", "\n".join(detalhe)
             )
-            messagebox.showwarning("Lote recebido — aguardando o portal", "\n".join(detalhe))
+        elif (
+            resultado.numero_recibo
+            and resultado.situacao
+            and str(resultado.situacao.get("codigo") or "") in {"100", "400", "401"}
+        ):
+            recibo = resultado.numero_recibo
+            self.var_status.set(
+                f"Lote recebido — recibo {recibo}. Acompanhe em Guias em acompanhamento."
+            )
+            self._log(
+                f">>> Lote recebido (recibo {recibo}) e ainda em processamento. "
+                "O painel Guias em acompanhamento segue o portal e entrega o PDF "
+                "sozinho; você já pode emitir outra guia agora."
+            )
+            self._acompanhar_recibo(resultado)
+        elif (
+            resultado.numero_recibo
+            and resultado.situacao
+            and str(resultado.situacao.get("codigo") or "") == "404"
+        ):
+            recibo = resultado.numero_recibo
+            self.var_status.set(
+                f"Lote com erro no portal (recibo {recibo}). Emitindo pelo site do GNRE..."
+            )
+            self._log(
+                f">>> O portal manteve o recibo {recibo} com erro de processamento "
+                "(404 — é do portal, não do certificado). Nenhuma guia foi gerada "
+                "ainda; o painel Guias em acompanhamento emite pelo site do GNRE "
+                "agora e entrega o PDF sozinho."
+            )
+            self._acompanhar_recibo(resultado)
+            detalhe = list(resultado.mensagens) or [
+                "O portal não processou o lote (404)."
+            ]
+            detalhe.append(f"\nRecibo do lote: {recibo}.")
+            detalhe.append(
+                "Nenhuma guia foi gerada ainda. O app segue no painel Guias em "
+                "acompanhamento: emite pelo site do GNRE agora e entrega o PDF "
+                "sozinho. Se o site também não liberar, peça a liberação desse "
+                "lote ao portal GNRE."
+            )
+            messagebox.showwarning("GNRE — lote com erro no portal", "\n".join(detalhe))
+        elif resultado.numero_recibo and not (resultado.situacao or {}).get("codigo"):
+            # Portal sem resposta (host HTML/fora): nenhum lote foi reenviado,
+            # mas o recibo existe — o painel tenta de novo sozinho.
+            recibo = resultado.numero_recibo
+            self.var_status.set(
+                f"Portal sem resposta — recibo {recibo} em acompanhamento."
+            )
+            self._log(
+                f">>> O portal não respondeu sobre o recibo {recibo}; nada foi "
+                "reenviado. O painel Guias em acompanhamento tenta de novo "
+                "sozinho e entrega o PDF quando o portal voltar."
+            )
+            self._acompanhar_recibo(resultado)
         elif resultado.ambiente == "portal":
             self.var_status.set("O portal estadual não concluiu a emissão.")
             detalhe = list(resultado.mensagens) or ["Falha não detalhada no portal."]
@@ -2472,13 +2762,35 @@ class AppGNRE:
         else:
             self.var_status.set("Falha na emissão. Veja o andamento.")
             detalhe = list(resultado.mensagens) or ["Falha não detalhada."]
+            origem = resultado.falha_origem
+            rotulos = {
+                "portal": (
+                    "PORTAL GNRE — instabilidade ou erro de processamento do portal "
+                    "(não é o certificado)"
+                ),
+                "certificado": (
+                    "CERTIFICADO — recibo de outro certificado ou certificado sem "
+                    "habilitação"
+                ),
+                "dados": "DADOS DA NF-E/UF — confira os dados da NF-e e as regras da UF",
+            }
+            titulo = {
+                "portal": "Falha na GNRE — portal",
+                "certificado": "Falha na GNRE — certificado",
+                "dados": "Falha na GNRE — dados",
+            }.get(origem, "Falha na GNRE")
+            if origem in rotulos:
+                detalhe.insert(0, f"Origem: {rotulos[origem]}.\n")
             if resultado.numero_recibo:
                 detalhe.append(
                     f"O lote já foi recebido pelo portal (recibo {resultado.numero_recibo}). "
-                    "Clique de novo em 'Emitir guia' com a mesma NF-e para "
-                    "consultar esse recibo antes de reenviar."
+                    "O app segue acompanhando o recibo no painel Guias em acompanhamento."
                 )
-            messagebox.showerror("Falha na GNRE", "\n".join(detalhe))
+                if origem == "portal":
+                    # Falha do portal com recibo existente: nada a reenviar agora;
+                    # o painel consulta sozinho e entrega o PDF quando liberar.
+                    self._acompanhar_recibo(resultado)
+            messagebox.showerror(titulo, "\n".join(detalhe))
 
         self.em_execucao = False
         self.btn_emitir.configure(state="normal")
@@ -2544,9 +2856,11 @@ class AppGNRE:
             linhas.append("Ainda em processamento no portal:")
             for item in pendentes:
                 linhas.append(f"- NF-e {item['numero']}: {item['mensagem']}")
+                if item.get("resultado") is not None:
+                    self._acompanhar_recibo(item["resultado"])
             linhas.append(
-                "Reenvie o mesmo lote depois: as NF-e já emitidas são apenas "
-                "consultadas, sem novo envio."
+                "O painel Guias em acompanhamento segue esses recibos sozinho e "
+                "salva/abre o PDF automaticamente quando o portal concluir."
             )
         if indisponiveis:
             linhas.append("")
@@ -2724,12 +3038,491 @@ class AppGNRE:
         self.var_status.set(f"Guia pronta para pagamento: {destino.name}")
         self._abrir_pdf(destino)
 
-    def _pasta_guias(self) -> Path:
-        pasta = Path(self.config.pasta_saida) if self.config else DADOS_DIR / "guias"
+    def _pasta_lotes(self) -> Path:
+        pasta = (
+            Path(self.config.pasta_saida)
+            if self.config
+            else DADOS_DIR / "lotes"
+        )
         if not pasta.is_absolute():
             pasta = DADOS_DIR / pasta
         pasta.mkdir(parents=True, exist_ok=True)
         return pasta
+
+    def _pasta_guias(self) -> Path:
+        pasta = (
+            Path(self.config.pasta_pdf)
+            if self.config
+            else DADOS_DIR / "guias"
+        )
+        if not pasta.is_absolute():
+            pasta = DADOS_DIR / pasta
+        pasta.mkdir(parents=True, exist_ok=True)
+        return pasta
+
+    # ------------------------------------------------------------------
+    # site nacional do GNRE (fallback do WS) e acompanhamento
+    # ------------------------------------------------------------------
+
+    def _item_do_indice(self, chave: str, tolerante: bool = True) -> dict | None:
+        if self.config is None or self.config.indice_guias is None or not chave:
+            return None
+        try:
+            bruto = ler_indice_guias(self.config, tolerante=tolerante)
+        except Exception:
+            return None
+        for ambiente in ("1", "2"):
+            item = bruto.get(f"{ambiente}:{chave}")
+            if isinstance(item, dict):
+                return item
+        return None
+
+    def _site_em_curso_ativo(self, chave: str) -> bool:
+        if not chave:
+            return False
+        with self._site_em_curso_lock:
+            return chave in self._site_em_curso
+
+    def _falha_transitoria(self, resultado: ResultadoEmissao) -> bool:
+        """Falha que pode se resolver repetindo depois, sem emitir pelo site.
+
+        O 429 nem chega ao serviço (o lote não existe), e um derrubamento do
+        portal ou timeout deixa dúvida se o lote foi aceito — nos dois casos,
+        acionar o robô do site agora pode criar uma guia dupla.
+        """
+        texto = " ".join(resultado.mensagens or [])
+        if not texto:
+            return False
+        marcas = (
+            "429",
+            "limitou as requisições",
+            "site do GNRE está fora do ar",
+            "Falha de comunicação",
+            "HTTP 502",
+            "HTTP 503",
+            "HTTP 504",
+        )
+        return any(marca in texto for marca in marcas)
+
+    def _uf_diagnostico_valor(self, uf: str) -> tuple[str, str] | None:
+        agora = time.monotonic()
+        with self._uf_diagnostico_lock:
+            guardado = self._uf_diagnostico.get(uf)
+            if guardado is not None and guardado[0] > agora:
+                return guardado[1]
+        valor = None
+        try:
+            valor = disponibilidade_uf(uf, config=self.config, ambiente="1")
+        except Exception:
+            valor = None
+        with self._uf_diagnostico_lock:
+            self._uf_diagnostico[uf] = (agora + 90.0, valor)
+        return valor
+
+    def _registrar_diagnostico_uf(self, uf: str, registrar) -> None:
+        """Status rápido da UF no portal, só para apontar onde está o problema."""
+        if not uf:
+            return
+        valor = self._uf_diagnostico_valor(uf)
+        if valor is None:
+            registrar(
+                f"Diagnóstico: a UF {uf} não informou disponibilidade no portal."
+            )
+            return
+        comunicacao, requisicao = valor
+        if comunicacao == "A" and requisicao == "A":
+            registrar(
+                f"Diagnóstico: UF {uf} comunicação A, requisição A — a UF está "
+                "ok; o problema está no processamento do lote (WS) ou na geração."
+            )
+        else:
+            registrar(
+                f"Diagnóstico: UF {uf} comunicação {comunicacao or '?'}, "
+                f"requisição {requisicao or '?'} — o problema está na UF; o "
+                "site pode não gerar a guia enquanto ela estiver indisponível."
+            )
+
+    def _ac_caminho_site(self, resultado, origem: str = "nfe") -> str:
+        """XML que o robô do site nacional usa: lote (NF-e) ou CT-e."""
+        if resultado is None:
+            return ""
+        lote = getattr(resultado, "lote_path", None)
+        dados = getattr(resultado, "dados", None)
+        caminho = getattr(dados, "caminho", "") if dados is not None else ""
+        if origem == "nfe":
+            if lote and Path(str(lote)).exists():
+                return str(lote)
+            if caminho and Path(str(caminho)).exists():
+                return str(caminho)
+            return ""
+        if caminho and Path(str(caminho)).exists():
+            return str(caminho)
+        if lote and Path(str(lote)).exists():
+            return str(lote)
+        return ""
+
+    def _tentar_site_em_falha(
+        self,
+        caminho: str,
+        dados,
+        resultado: ResultadoEmissao,
+        origem: str = "nfe",
+    ) -> ResultadoEmissao:
+        """Lote do WS morreu sem guia: emite pelo site nacional do GNRE."""
+        if (
+            resultado is None
+            or resultado.ambiente == "portal"
+            or resultado.sucesso
+            or resultado.guia_divergente
+        ):
+            return resultado
+        if getattr(resultado, "_site_tentado", False):
+            return resultado
+        if resultado.pdf_path or self._guias_processadas(resultado):
+            return resultado
+        if resultado.uf_indisponivel:
+            return resultado
+        registrar = lambda mensagem: self.fila.put(("log", mensagem))
+        codigo = str((resultado.situacao or {}).get("codigo") or "")
+        if codigo in {"100", "400", "401", "403", "603"}:
+            # Pendente (100/400/401), guia invalidada no processamento (403)
+            # ou recibo de outro certificado (603): o painel trata e aciona o
+            # robô do site na hora. Emitir aqui poderia duplicar a guia.
+            return resultado
+        if codigo == "404":
+            return resultado
+        if self._falha_transitoria(resultado):
+            # 429/portal fora do ar/queda de comunicação: repetir depois é
+            # seguro e barato; emitir pelo site agora pode duplicar a guia.
+            setattr(resultado, "_site_tentado", True)
+            uf = str(getattr(dados, "uf_favorecida", "") or "")
+            if not uf and resultado.dados is not None:
+                uf = str(getattr(resultado.dados, "uf_favorecida", "") or "")
+            self._registrar_diagnostico_uf(uf, registrar)
+            registrar(
+                "AVISO: o portal limitou ou não respondeu; nada foi emitido. "
+                "Aguarde alguns segundos e clique em Emitir de novo — o app "
+                "reaproveita o recibo, se o lote tiver sido aceito."
+            )
+            return resultado
+        resumo = resultado.resumo_lote or {}
+        if getattr(resultado, "numero_recibo", "") and not codigo:
+            # O recibo existe, mas o portal não disse a situação (host fora,
+            # página HTML de erro): o lote pode estar vivo; emitir pelo site
+            # agora duplicaria a guia.
+            setattr(resultado, "_site_tentado", True)
+            registrar(
+                f"AVISO: o recibo {resultado.numero_recibo} não respondeu; nada "
+                "foi emitido. Aguarde alguns instantes e clique em Emitir de "
+                "novo — o app consulta o mesmo recibo antes de reenviar."
+            )
+            return resultado
+        caminho_site = self._ac_caminho_site(resultado, origem)
+        if not caminho_site:
+            registrar(
+                "AVISO: não há XML de lote para o robô do site nacional; "
+                "nada foi emitido pelo site."
+            )
+            return resultado
+        detalhamento = resumo.get("detalhamento")
+        if not detalhamento:
+            itens_resumo = resumo.get("itens") or []
+            if itens_resumo and isinstance(itens_resumo[0], dict):
+                detalhamento = itens_resumo[0].get("detalhamento")
+        site = self._emitir_pelo_site(
+            caminho_site,
+            dados,
+            origem=origem,
+            vencimento=resumo.get("data_vencimento"),
+            pagamento=resumo.get("data_pagamento"),
+            tipo_doc_origem=resumo.get("documento_tipo"),
+            detalhamento=detalhamento,
+        )
+        setattr(resultado, "_site_tentado", True)
+        if site is not None and site.sucesso and site.pdf_path:
+            return site
+        return resultado
+
+    def _emitir_pelo_site(
+        self,
+        caminho: str,
+        dados=None,
+        origem: str = "nfe",
+        vencimento=None,
+        pagamento=None,
+        liberar=None,
+        tipo_doc_origem: str | None = None,
+        detalhamento: str | None = None,
+        cancelar=None,
+    ) -> ResultadoEmissao | None:
+        """Fallback do WS travado: site nacional do GNRE, válido para toda UF."""
+        if portal_site is None:
+            return None
+        registrar = lambda mensagem: self.fila.put(("log", mensagem))
+        doc = "NF-e" if origem == "nfe" else "CT-e"
+        chave = str(getattr(dados, "chave", "") or "")
+        if origem == "nfe" and chave:
+            item = self._item_do_indice(chave)
+            if item is not None:
+                registrar(
+                    "AVISO: esta NF-e já consta como emitida no histórico; "
+                    "não vou emitir outra guia pelo site."
+                )
+                return None
+        uf = (getattr(dados, "uf_favorecida", "") if dados is not None else "") or ""
+        self._registrar_diagnostico_uf(uf, registrar)
+        if liberar is not None:
+            registrar(
+                ">>> Robô do site iniciado em paralelo com o lote"
+                + (f" (UF {uf})" if uf else "")
+                + f" ({doc}); ele só emite se o lote travar ou falhar."
+            )
+        else:
+            registrar(
+                ">>> O lote do WS não devolveu o PDF"
+                + (f" (UF {uf})" if uf else "")
+                + f"; emitindo pelo site do GNRE agora ({doc})."
+            )
+        if chave:
+            with self._site_em_curso_lock:
+                self._site_em_curso[chave] = time.monotonic()
+        try:
+            resultado = portal_site.emitir(
+                caminho,
+                dados=dados,
+                log=registrar,
+                visivel=self._portal_visivel,
+                saida_dir=self._pasta_guias(),
+                vencimento=vencimento,
+                pagamento=pagamento,
+                liberar=liberar,
+                tipo_doc_origem=tipo_doc_origem,
+                detalhamento=detalhamento,
+                cancelar=cancelar,
+            )
+        finally:
+            if chave:
+                with self._site_em_curso_lock:
+                    self._site_em_curso.pop(chave, None)
+        if resultado.sucesso and resultado.pdf_path:
+            resultado.ambiente = "1"
+            resultado.falha_origem = ""
+            setattr(resultado, "origem_site", True)
+            resultado.avisos.append(
+                "Guia emitida pelo site do GNRE; o lote do WS foi abandonado "
+                "(sem reenvio) para não duplicar a guia."
+            )
+            registrar(">>> Guia emitida pelo site; entregando o PDF.")
+        elif callable(cancelar) and cancelar():
+            registrar(">>> Guia do lote já entregue; robô do site encerrado sem emitir.")
+        else:
+            detalhe = " | ".join(resultado.mensagens) or "sem detalhe"
+            registrar(f"AVISO: o site do GNRE não concluiu ({detalhe}).")
+        return resultado
+
+    def _acompanhar_recibo(
+        self, resultado: ResultadoEmissao, origem: str = "nfe", host=None
+    ) -> None:
+        """Coloca o recibo no painel de acompanhamento (ou reaproveita o existente)."""
+        recibo = resultado.numero_recibo or ""
+        if not recibo:
+            return
+        existente = Acompanhamento._por_recibo.get(recibo)
+        if existente is not None:
+            self._mostrar_acompanhamento()
+            self.painel_guias.selecionar(recibo)
+            self._log(
+                f"A guia do recibo {recibo} já está sendo acompanhada no painel."
+            )
+            return
+        try:
+            acompanhamento = Acompanhamento(host or self, resultado, origem)
+        except Exception as erro:
+            self._log(
+                f"AVISO: não consegui criar o acompanhamento ({erro}); "
+                "acompanhe o recibo pelo portal."
+            )
+            return
+        try:
+            self.painel_guias.adicionar(acompanhamento)
+            self._mostrar_acompanhamento()
+        except Exception as erro:
+            # O acompanhamento já foi criado (thread ativa): não pode nascer um
+            # segundo monitor para o mesmo recibo.
+            self._log(
+                f"AVISO: o painel não aceitou a linha ({erro}); a guia segue "
+                "sendo acompanhada em segundo plano."
+            )
+
+    def _painel_guias_atualizado(self) -> None:
+        return
+
+    def _notificar_guia(self, acompanhamento: Acompanhamento) -> None:
+        """Abinha que sobe do rodapé quando a guia fica pronta."""
+        antigo = getattr(self, "_aviso_guia", None)
+        if antigo is not None and antigo.winfo_exists():
+            antigo.destroy()
+        caixa = Quadro(self.root, bg=SUCESSO)
+        dentro = Quadro(caixa, bg="#FFFFFF")
+        dentro.pack(fill="both", expand=True, padx=1, pady=1)
+        texto = Quadro(dentro, bg="#FFFFFF")
+        texto.pack(side="left", padx=(12, 10), pady=8)
+        Rotulo(
+            texto,
+            text=f"Guia pronta — {acompanhamento.rotulo}",
+            bg="#FFFFFF",
+            fg=TEXTO,
+            font=(self.fonte, 9, "bold"),
+        ).pack(anchor="w")
+        Rotulo(
+            texto,
+            text="PDF salvo na pasta das guias e aberto na tela.",
+            bg="#FFFFFF",
+            fg=TEXTO_SUAVE,
+            font=(self.fonte, 8),
+        ).pack(anchor="w")
+        acoes = Quadro(dentro, bg="#FFFFFF")
+        acoes.pack(side="right", padx=8)
+        ttkb.Button(
+            acoes,
+            text="Abrir PDF",
+            bootstyle="secondary-outline",
+            command=lambda: self._abrir_pdf(acompanhamento.destino)
+            if acompanhamento.destino is not None
+            else None,
+        ).pack(side="left", padx=(0, 6), pady=8)
+        self._aviso_guia = caixa
+        caixa.place(relx=1.0, rely=1.0, anchor="se", x=-16, y=96)
+
+        def subir(passo: int = 0) -> None:
+            if not caixa.winfo_exists():
+                return
+            valores = (64, 44, 28, 16, 6, -4, -12)
+            caixa.place_configure(y=valores[passo])
+            if passo + 1 < len(valores):
+                caixa.after(30, lambda: subir(passo + 1))
+
+        def sair(passo: int = 0) -> None:
+            if not caixa.winfo_exists():
+                return
+            valores = (-12, 8, 32, 62, 96)
+            caixa.place_configure(y=valores[passo])
+            if passo + 1 < len(valores):
+                caixa.after(25, lambda: sair(passo + 1))
+            else:
+                caixa.destroy()
+
+        ttkb.Button(
+            acoes,
+            text="Fechar",
+            bootstyle="secondary-outline",
+            command=sair,
+        ).pack(side="left", pady=8)
+        caixa.after(120, subir)
+        caixa.after(9000, sair)
+
+    def _notificar_duplicada(
+        self, rotulo: str, recibo: str, numeros: list[str]
+    ) -> None:
+        """Abinha vermelha: o WS concluiu o lote depois da guia do site."""
+        antigo = getattr(self, "_aviso_duplicada", None)
+        if antigo is not None and antigo.winfo_exists():
+            antigo.destroy()
+        caixa = Quadro(self.root, bg=PERIGO)
+        dentro = Quadro(caixa, bg="#FFFFFF")
+        dentro.pack(fill="both", expand=True, padx=1, pady=1)
+        texto = Quadro(dentro, bg="#FFFFFF")
+        texto.pack(side="left", padx=(12, 10), pady=8)
+        Rotulo(
+            texto,
+            text=f"Guia duplicada no WS — {rotulo} — NÃO PAGUE",
+            bg="#FFFFFF",
+            fg=PERIGO,
+            font=(self.fonte, 9, "bold"),
+        ).pack(anchor="w")
+        Rotulo(
+            texto,
+            text=(
+                f"O WS concluiu o lote (recibo {recibo}) depois da guia do site "
+                f"e criou {', '.join(numeros)}. Peça o cancelamento na SEFAZ."
+            ),
+            bg="#FFFFFF",
+            fg=TEXTO_SUAVE,
+            font=(self.fonte, 8),
+        ).pack(anchor="w")
+        acoes = Quadro(dentro, bg="#FFFFFF")
+        acoes.pack(side="right", padx=8)
+        self._aviso_duplicada = caixa
+        caixa.place(relx=1.0, rely=1.0, anchor="se", x=-16, y=96)
+
+        def subir(passo: int = 0) -> None:
+            if not caixa.winfo_exists():
+                return
+            valores = (64, 44, 28, 16, 6, -4, -12)
+            caixa.place_configure(y=valores[passo])
+            if passo + 1 < len(valores):
+                caixa.after(30, lambda: subir(passo + 1))
+
+        def sair(passo: int = 0) -> None:
+            if not caixa.winfo_exists():
+                return
+            valores = (-12, 8, 32, 62, 96)
+            caixa.place_configure(y=valores[passo])
+            if passo + 1 < len(valores):
+                caixa.after(25, lambda: sair(passo + 1))
+            else:
+                caixa.destroy()
+
+        ttkb.Button(
+            acoes,
+            text="Fechar",
+            bootstyle="secondary-outline",
+            command=sair,
+        ).pack(pady=8)
+        caixa.after(120, subir)
+        caixa.after(20000, sair)
+
+    # interface do host para o acompanhamento (NF-e e CT-e)
+
+    def _ac_config(self):
+        return self.config
+
+    def _ac_config_path(self) -> Path:
+        return CONFIG_PATH
+
+    def _ac_emitir_pelo_site(self, origem, caminho, dados=None, **kwargs):
+        return self._emitir_pelo_site(caminho, dados=dados, origem=origem, **kwargs)
+
+    def _ac_entregar_pdf(self, resultado):
+        return self._entregar_pdf(resultado)
+
+    def _ac_retomar_pdf(self, resultado) -> None:
+        self._retomar_pdf(resultado, silencioso=True)
+
+    def _ac_abrir_pdf(self, caminho) -> None:
+        self._abrir_pdf(caminho)
+
+    def _ac_status(self, texto: str) -> None:
+        self.var_status.set(texto)
+
+    def _ac_log(self, mensagem: str) -> None:
+        self._log(mensagem)
+
+    def _ac_notificar_guia(self, acompanhamento) -> None:
+        self._notificar_guia(acompanhamento)
+
+    def _ac_notificar_duplicada(self, rotulo, recibo, numeros) -> None:
+        self._notificar_duplicada(rotulo, recibo, numeros)
+
+    def _ac_pdf_do_historico(self, origem: str, chave: str):
+        if origem != "nfe":
+            return None
+        item = self._item_do_indice(chave)
+        pdf = item.get("pdf") if item else None
+        if pdf and Path(str(pdf)).exists():
+            return Path(str(pdf))
+        return None
+
 
     def _quarentenar_pdf(self, resultado: ResultadoEmissao, motivo: str) -> None:
         """Tira de circulação um PDF que não confere com a NF-e."""
