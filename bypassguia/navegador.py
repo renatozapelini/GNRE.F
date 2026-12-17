@@ -1,4 +1,4 @@
-"""Chromium usado pelo robô: descoberta e instalação na máquina do usuário."""
+"""Navegador usado pelo robô: descoberta e instalação na máquina do usuário."""
 
 from __future__ import annotations
 
@@ -13,9 +13,15 @@ if os.environ.get("PLAYWRIGHT_BROWSERS_PATH") in (None, "", "0"):
     _base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
     os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(Path(_base) / "ms-playwright")
 
+NOMES = {"firefox": "Firefox", "chromium": "Chromium"}
+
 
 class NavegadorAusente(RuntimeError):
     pass
+
+
+def _rotulo(nome: str) -> str:
+    return NOMES.get(nome, nome)
 
 
 def pasta() -> Path:
@@ -29,50 +35,65 @@ def _driver() -> tuple[str, str]:
     return str(node), str(cli)
 
 
-def revisao() -> str | None:
+def revisao(nome: str = "chromium") -> str | None:
     try:
         caminho = Path(_driver()[1]).parent / "browsers.json"
         dados = json.loads(caminho.read_text(encoding="utf-8"))
         for navegador in dados.get("browsers", []):
-            if navegador.get("name") == "chromium":
+            if navegador.get("name") == nome:
                 return str(navegador.get("revision") or "")
     except Exception:
         return None
     return None
 
 
-def instalado() -> bool:
+def firefox_oficial() -> str | None:
+    """Caminho do Firefox instalado de verdade (usado como canal do Playwright)."""
+    for chave in ("PROGRAMFILES", "PROGRAMFILES(X86)"):
+        base = os.environ.get(chave)
+        if not base:
+            continue
+        exe = Path(base) / "Mozilla Firefox" / "firefox.exe"
+        if exe.is_file():
+            return str(exe)
+    return None
+
+
+def instalado(nome: str = "chromium") -> bool:
     raiz = pasta()
-    esperada = revisao()
+    esperada = revisao(nome)
     if esperada:
-        return (raiz / f"chromium-{esperada}").is_dir()
-    return raiz.is_dir() and any(raiz.glob("chromium-*"))
+        return (raiz / f"{nome}-{esperada}").is_dir()
+    return raiz.is_dir() and any(raiz.glob(f"{nome}-*"))
 
 
-def instalar(log=None) -> None:
+def instalar(nome: str = "chromium", log=None) -> None:
     log = log or (lambda mensagem: None)
     node, cli = _driver()
-    log("Baixando o navegador do portal (uma única vez, cerca de 170 MB)...")
-    processo = subprocess.run(
-        [node, cli, "install", "chromium", "--no-shell"],
-        capture_output=True,
-        text=True,
-        env=os.environ.copy(),
-    )
-    if processo.returncode != 0:
-        # versões antigas do driver não conhecem --no-shell
+    rotulo = _rotulo(nome)
+    log(f"Baixando o navegador do portal ({rotulo}, cerca de 90 a 170 MB)...")
+    tentativas = [["install", nome]]
+    if nome == "chromium":
+        tentativas.insert(0, ["install", "chromium", "--no-shell"])
+    processo = None
+    for argumentos in tentativas:
         processo = subprocess.run(
-            [node, cli, "install", "chromium"],
+            [node, cli, *argumentos],
             capture_output=True,
             text=True,
             env=os.environ.copy(),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    if processo.returncode != 0:
-        detalhe = (processo.stderr or processo.stdout or "").strip().splitlines()
+        if processo.returncode == 0:
+            break
+    if processo is None or processo.returncode != 0:
+        detalhe = ((processo.stderr or processo.stdout) if processo else "").strip()
         raise NavegadorAusente(
-            "Não consegui baixar o navegador do portal"
-            + (f": {detalhe[-1]}" if detalhe else ".")
+            f"Não consegui baixar o navegador do portal ({rotulo})"
+            + (f": {detalhe.splitlines()[-1]}" if detalhe else ".")
         )
-    if not instalado():
-        raise NavegadorAusente("O navegador foi baixado, mas não foi localizado.")
-    log("Navegador do portal instalado.")
+    if not instalado(nome):
+        raise NavegadorAusente(
+            f"O navegador {rotulo} foi baixado, mas não foi localizado."
+        )
+    log(f"Navegador do portal ({rotulo}) instalado.")

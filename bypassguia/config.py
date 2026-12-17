@@ -12,14 +12,23 @@ PADRAO: dict[str, Any] = {
     "modo_visivel": False,
     "abrir_pdf": True,
     "tentar_visivel_em_captcha": True,
+    "exibir_somente_captcha": True,
+    "navegador_fora_da_tela": True,
+    # Portais estaduais (SP/ES/PR) usam Chromium; o GR-PR abre os
+    # vue-multiselect sem os timeouts de estabilidade do Firefox.
+    "navegador_robo_estadual": "chromium",
+    # Mascara os sinais de automação do Chromium do robô (navigator.webdriver
+    # e --enable-automation): o reCAPTCHA v3 do GR-PR devolvia Score (0.0)
+    # mesmo com o preenchimento correto.
+    "modo_discreto": True,
     "timeout_ms": 45000,
     "espera_portal_ms": 20000,
+    "captcha_timeout_ms": 300000,
     "ufs": {
         "SP": {
             "ativo": True,
-            "url": "https://www4.fazenda.sp.gov.br/DareICMS/DareAvulso",
-            "receita_transporte": "11101",
-            "observacao": "CT-e {chave}",
+            "url": "https://www4.fazenda.sp.gov.br/DareICMS/GnreLote",
+            "receita_gnre": "100030",
             "telefone_fallback": "4835121000",
         },
         "ES": {

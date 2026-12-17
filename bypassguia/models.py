@@ -78,6 +78,8 @@ class Guia:
     referencia_ano: int = 0
     vencimento: date | None = None
     emissao: date | None = None
+    valor_mercadoria: Decimal | None = None
+    valor_cte: Decimal | None = None
     observacao: str = ""
     origem: str = "cte"
     avisos: list[str] = field(default_factory=list)

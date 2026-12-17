@@ -20,7 +20,7 @@ import ttkbootstrap as ttkb
 from ttkbootstrap.style import ThemeDefinition
 
 from calendario import vencimento_padrao
-from certificado import carregar_certificado
+from certificado import carregar_certificado, limpar_sobras
 from gnre_api import (
     ClienteGNRE,
     ConfigGNRE,
@@ -1312,7 +1312,7 @@ class AppGNRE:
         estado = "visível" if self._portal_visivel else "oculto"
         self._log(
             f"Portal estadual: navegador {estado}. "
-            "Use visível somente quando o portal pedir captcha."
+            "Se o portal pedir captcha, o navegador abre sozinho para você resolver."
         )
         self.var_status.set(f"Navegador do portal: {estado}.")
 
@@ -2465,8 +2465,9 @@ class AppGNRE:
             messagebox.showerror(
                 "Emissão pelo portal estadual",
                 mensagem
-                + "\n\nO navegador do robô é oculto por padrão. Se o portal exigir "
-                "captcha, use 'Portal: mostrar navegador' e emita novamente.",
+                + "\n\nO navegador do robô é oculto por padrão; se o portal pedir "
+                "captcha, ele abre sozinho só com o quadro do desafio para você "
+                "resolver.",
             )
         else:
             self.var_status.set("Falha na emissão. Veja o andamento.")
@@ -3269,8 +3270,8 @@ class DialogoAjuda(Janela):
         (
             "i",
             "SP, ES e PR são emitidos no portal do estado pelo robô do próprio app. "
-            "O navegador do robô fica oculto; se o portal pedir captcha, use "
-            "'Portal: mostrar navegador' e repita a emissão.",
+            "O navegador do robô fica oculto; se o portal pedir captcha, ele abre "
+            "sozinho só com o quadro do desafio para você resolver e a emissão segue.",
         ),
         (
             "i",
@@ -3451,6 +3452,10 @@ def main() -> None:
             f"do programa.\n\nPasta: {DADOS_DIR}\n\n{erro}",
         )
         return
+    try:
+        limpar_sobras()
+    except Exception:
+        pass
     root = tk.Tk()
     AppGNRE(root)
     root.mainloop()

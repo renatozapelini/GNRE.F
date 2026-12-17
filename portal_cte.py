@@ -53,6 +53,10 @@ def emitir(
         config = carregar()
         if visivel is not None:
             config["modo_visivel"] = bool(visivel)
+        # Portal pediu captcha: abre o navegador (só o quadro do desafio) e
+        # espera o usuário resolver, mesmo que a emissão tenha começado oculta.
+        config["tentar_visivel_em_captcha"] = True
+        config["exibir_somente_captcha"] = True
         runner = Runner(
             config=config,
             log=_log,
@@ -88,11 +92,18 @@ def emitir(
         return resultado
     if entrega.estado == "captcha":
         resultado.pdf_path = None
-        resultado.mensagens = [
-            f"O portal {uf} pediu captcha. Use 'Portal: mostrar navegador' "
-            "e emita novamente.",
-            entrega.mensagem,
-        ]
+        if config.get("modo_visivel"):
+            resultado.mensagens = [
+                "O tempo para resolver o captcha no navegador terminou.",
+                entrega.mensagem,
+            ]
+        else:
+            resultado.mensagens = [
+                "O portal pediu captcha: o navegador abriu automaticamente para "
+                "você resolver, mas o tempo terminou. Emita novamente e conclua a "
+                "verificação na janela do navegador.",
+                entrega.mensagem,
+            ]
         return resultado
     resultado.pdf_path = None
     resultado.mensagens = [entrega.mensagem or "Falha ao emitir pelo portal."]

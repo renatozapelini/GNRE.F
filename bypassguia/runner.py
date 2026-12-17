@@ -11,7 +11,14 @@ from typing import Callable
 
 from playwright.sync_api import sync_playwright
 
-from .adapters import CaptchaRequerido, DivergenciaGuia, FalhaPortal, adapter_para
+from .adapters import (
+    CaptchaRequerido,
+    DivergenciaGuia,
+    FalhaPortal,
+    LoteConcluido,
+    RecusaPortal,
+    adapter_para,
+)
 from .config import carregar
 from .models import Guia
 from .navegador import NavegadorAusente, instalado
@@ -20,6 +27,16 @@ from .pdfcheck import carimbar_nao_pague, conferir_pdf
 from .xml_reader import ErroXML, ler_xml
 
 INDICE_PATH = DADOS / "emitidas.json"
+
+NAVEGADOR_ESTADUAL_PADRAO = "chromium"
+
+
+MODO_DISCRETO_JS = """
+Object.defineProperty(Navigator.prototype, 'webdriver', {
+  get: () => undefined,
+  configurable: true,
+});
+"""
 
 Log = Callable[[str, str], None]
 
@@ -50,7 +67,11 @@ class Runner:
         self.log: Log = log or _sem_log
         self.saida_dir = Path(saida_dir) if saida_dir else SAIDA_DIR
 
-    def processar(self, caminho: str | Path, modo_visivel: bool | None = None) -> Entrega:
+    def processar(
+        self,
+        caminho: str | Path,
+        modo_visivel: bool | None = None,
+    ) -> Entrega:
         caminho = Path(caminho)
         try:
             guia = ler_xml(caminho)
@@ -69,17 +90,29 @@ class Runner:
             if modo_visivel is None
             else modo_visivel
         )
+
+        def tentar(mostrar: bool, somente: bool = False):
+            return self._executar(
+                adapter, guia, mostrar, entrega, captcha_somente=somente
+            )
+
         resultado = None
         try:
-            resultado = self._executar(adapter, guia, visivel, entrega)
+            resultado = self._tentar_com_calma(adapter, lambda: tentar(visivel))
         except CaptchaRequerido as erro:
             if visivel or not self.config.get("tentar_visivel_em_captcha", True):
                 entrega.estado = "captcha"
                 entrega.mensagem = str(erro)
                 return entrega
-            self.log("Portal pediu captcha; abrindo o navegador para confirmação.", "aviso")
+            somente = bool(self.config.get("exibir_somente_captcha", True))
+            self.log(
+                "Portal pediu captcha; exibindo somente o reCAPTCHA para confirmação."
+                if somente
+                else "Portal pediu captcha; abrindo o navegador para confirmação.",
+                "aviso",
+            )
             try:
-                resultado = self._executar(adapter, guia, True, entrega)
+                resultado = tentar(True, somente)
             except CaptchaRequerido as novo:
                 entrega.estado = "captcha"
                 entrega.mensagem = str(novo)
@@ -91,6 +124,10 @@ class Runner:
             entrega.estado = "divergente"
             entrega.mensagem = str(erro)
             return entrega
+        except LoteConcluido as erro:
+            entrega.mensagem = str(erro)
+            self.log(str(erro), "passo" if self._cancelado() else "aviso")
+            return entrega
         except (FalhaPortal, Exception) as erro:
             entrega.mensagem = str(erro)
             self.log(f"Falha: {erro}", "erro")
@@ -98,33 +135,144 @@ class Runner:
 
         return self._entregar(entrega, resultado)
 
-    # ------------------------------------------------------------------ internos
-    def _executar(self, adapter, guia: Guia, visivel: bool, entrega: Entrega):
-        if not instalado():
-            raise NavegadorAusente(
-                "O navegador do portal não está instalado. Use Opções → "
-                "Instalar navegador do portal."
+    def _cancelado(self) -> bool:
+        cancelar = self.config.get("cancelar_emissao")
+        try:
+            return bool(cancelar()) if callable(cancelar) else False
+        except Exception:
+            return False
+
+    def _pode_repetir(self, adapter, erro: Exception) -> bool:
+        """Só repete a tentativa que falhou antes do envio final da guia.
+
+        Depois de ``submeteu`` o portal já pode ter emitido; repetir abriria
+        uma guia em duplicidade. Divergência, captcha pendente e recusa
+        anti-robô também não se repetem, e navegador fechado/site fora do ar
+        não voltam só por esperar.
+        """
+        if getattr(adapter, "submeteu", False):
+            return False
+        if not isinstance(erro, FalhaPortal) or isinstance(
+            erro, (DivergenciaGuia, CaptchaRequerido, LoteConcluido, RecusaPortal)
+        ):
+            return False
+        texto = str(erro).lower()
+        return not (
+            "navegador foi fechado" in texto or "está fora do ar" in texto
+        )
+
+    def _tentar_com_calma(self, adapter, tentar):
+        """Falha do robô: fecha o navegador e tenta mais uma vez, com calma."""
+        try:
+            return tentar()
+        except FalhaPortal as erro:
+            if not self._pode_repetir(adapter, erro):
+                raise
+            if self._cancelado():
+                raise LoteConcluido(
+                    "Guia do lote já entregue; o robô do site não será repetido."
+                )
+            self.log(
+                f"O robô do portal falhou ({erro}). Fechando o navegador e "
+                "tentando de novo com mais calma...",
+                "aviso",
             )
+            time.sleep(4)
+            adapter.config["modo_calmo"] = True
+            return tentar()
+
+    # ------------------------------------------------------------------ internos
+    def _executar(
+        self,
+        adapter,
+        guia: Guia,
+        visivel: bool,
+        entrega: Entrega,
+        captcha_somente: bool = False,
+    ):
+        if self._cancelado():
+            raise LoteConcluido(
+                "Guia do lote já entregue; o robô do site não foi aberto."
+            )
+        navegador = self.config.get("navegador_robo_estadual") or NAVEGADOR_ESTADUAL_PADRAO
+        if not instalado(navegador):
+            raise NavegadorAusente(
+                f"O navegador do portal ({navegador}) não está instalado. Use "
+                "o menu Portal: instalar navegador."
+            )
+        exibir_so = bool(self.config.get("exibir_somente_captcha", True))
+        # Navegador normal (não headless) já aberto fora da tela: o portal é
+        # preenchido sem aparecer e, se pedir captcha, só o desafio é exibido —
+        # sem uma segunda passada de preenchimento.
+        # Adapters que sobem XML (SP) rodam 100% ocultos em headless; se o
+        # portal pedir captcha, a retentativa visível abaixo mostra a janela.
+        fora_da_tela = (
+            not visivel
+            and exibir_so
+            and bool(self.config.get("navegador_fora_da_tela", True))
+            and not getattr(adapter, "oculto_headless", False)
+        )
+        captcha_somente = captcha_somente or (fora_da_tela and exibir_so)
+        argumentos: list[str] = []
+        if fora_da_tela or captcha_somente:
+            argumentos.append("--window-position=-32000,-32000")
+        if fora_da_tela:
+            argumentos += [
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+            ]
+        mostrar = visivel or fora_da_tela
         with sync_playwright() as playwright:
             try:
+                discreto = bool(self.config.get("modo_discreto", True))
+                if discreto:
+                    argumentos.append("--disable-blink-features=AutomationControlled")
                 contexto = playwright.chromium.launch_persistent_context(
                     str(PERFIL_DIR),
                     channel="chromium",
-                    headless=not visivel,
+                    headless=not mostrar,
                     viewport={"width": 1366, "height": 900},
                     locale="pt-BR",
                     accept_downloads=True,
+                    args=argumentos,
+                    ignore_default_args=(
+                        ["--enable-automation"] if discreto else None
+                    ),
                 )
+                if discreto:
+                    contexto.add_init_script(MODO_DISCRETO_JS)
             except Exception as erro:
                 if "Executable doesn't exist" in str(erro):
                     raise NavegadorAusente(
-                        "O navegador do portal precisa ser instalado. Use Opções → "
-                        "Instalar navegador do portal."
+                        f"O navegador do portal ({navegador}) precisa ser "
+                        "instalado. Use Opções → Instalar navegador do portal."
                     ) from erro
                 raise
             try:
+                adapter.modo_visivel = mostrar
                 paginas = contexto.pages
                 page = paginas[0] if paginas else contexto.new_page()
+                # A janela fica fora da tela (args -32000) durante todo o
+                # preenchimento. Minimizar foi testado e NÃO serve: o Chromium
+                # estrangula timers e a máscara do portal embaralha a digitação.
+                # Na retentativa o adapter precisa saber que o navegador está
+                # à vista e se deve mostrar apenas o quadro do captcha.
+                adapter.config = {
+                    **adapter.config,
+                    "modo_visivel": mostrar,
+                    "captcha_somente": captcha_somente,
+                }
+                if fora_da_tela or captcha_somente:
+                    from . import janela
+
+                    # Segunda passada: pega janelas que só ficaram visíveis
+                    # depois que o contexto terminou de subir.
+                    janela.mover_para_fora(espera=2.0)
+                if self._cancelado():
+                    raise LoteConcluido(
+                        "Guia do lote já entregue; robô do site fechado "
+                        "antes de emitir."
+                    )
                 return adapter.emitir(page, guia)
             finally:
                 try:
@@ -184,6 +332,8 @@ class Runner:
             "identificador": entrega.identificador,
             "cte": guia.numero_cte or guia.chave_cte,
             "valor": guia.valor_br,
+            "valor_mercadoria": str(guia.valor_mercadoria or ""),
+            "valor_cte": str(guia.valor_cte or ""),
             "detalhes": entrega.detalhes,
             "avisos": entrega.avisos,
         }

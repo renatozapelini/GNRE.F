@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import atexit
+import os
 import re
 import shutil
+import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +17,74 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.serialization import pkcs12
 from cryptography.x509.oid import NameOID
+
+_PREFIXO_PEM = "gnre_cert_"
+_ATIVOS: set[Path] = set()
+
+
+def _limpar_ativos() -> None:
+    for diretorio in list(_ATIVOS):
+        shutil.rmtree(diretorio, ignore_errors=True)
+    _ATIVOS.clear()
+
+
+atexit.register(_limpar_ativos)
+
+
+def _restringir_acl(diretorio: Path) -> None:
+    """Deixa a pasta da chave privada acessível só ao usuário atual (best effort)."""
+    if os.name != "nt":
+        return
+    usuario = os.environ.get("USERNAME") or ""
+    dominio = os.environ.get("USERDOMAIN") or ""
+    if not usuario:
+        return
+    conta = f"{dominio}\\{usuario}" if dominio else usuario
+    try:
+        subprocess.run(
+            [
+                "icacls",
+                str(diretorio),
+                "/inheritance:r",
+                "/grant:r",
+                f"{conta}:(OI)(CI)F",
+                "/T",
+                "/C",
+                "/Q",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+            # Sem console: o icacls rodava a cada cliente e piscava uma
+            # janelinha preta várias vezes por emissão.
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def limpar_sobras(horas: float = 1.0) -> int:
+    """Apaga pastas gnre_cert_* órfãs em TEMP (restos de fechamento/crash)."""
+    raiz = Path(tempfile.gettempdir())
+    limite = time.time() - horas * 3600
+    removidas = 0
+    try:
+        sobras = list(raiz.glob(_PREFIXO_PEM + "*"))
+    except OSError:
+        return 0
+    for diretorio in sobras:
+        if diretorio in _ATIVOS or not diretorio.is_dir():
+            continue
+        try:
+            if diretorio.stat().st_mtime > limite:
+                continue
+            shutil.rmtree(diretorio, ignore_errors=True)
+            removidas += 1
+        except OSError:
+            continue
+    return removidas
+
 
 
 @dataclass
@@ -35,6 +107,7 @@ class PemTemporario:
     key_path: Path
 
     def limpar(self) -> None:
+        _ATIVOS.discard(self.diretorio)
         shutil.rmtree(self.diretorio, ignore_errors=True)
 
 
@@ -113,7 +186,9 @@ def carregar_certificado(caminho_pfx: str | Path, senha: str) -> Certificado:
 
 def preparar_pem_temporario(cert: Certificado) -> PemTemporario:
     """Gera cert.pem (com cadeia) e key.pem para o requests usar no mTLS."""
-    diretorio = Path(tempfile.mkdtemp(prefix="gnre_cert_"))
+    diretorio = Path(tempfile.mkdtemp(prefix=_PREFIXO_PEM))
+    _ATIVOS.add(diretorio)
+    _restringir_acl(diretorio)
     cert_path = diretorio / "cert.pem"
     key_path = diretorio / "key.pem"
 

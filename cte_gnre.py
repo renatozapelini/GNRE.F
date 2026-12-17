@@ -13,9 +13,10 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -64,8 +65,27 @@ CODIGOS_GUIA_OK = {"0"}
 # Espera pela resposta do processamento (consulta pura, pode ser repetida):
 # timeout curto por tentativa, esperas crescentes e teto total por ambiente.
 POLL_TIMEOUT = {"1": 15, "2": 20}
-POLL_PRAZO = {"1": 120, "2": 180}
-POLL_ESPERAS = (0.4, 0.7, 1.0, 1.4, 1.8)
+# O portal GNRE pode levar muitos minutos para concluir o lote (401);
+# a espera é por prazo e não por número de consultas.
+POLL_PRAZO = {"1": 1800, "2": 900}
+POLL_INTERVALO = {"1": 3.0, "2": 3.0}
+POLL_REGISTRO_S = 20.0
+
+# O servidor do GNRE tem um limitador de rajada (medido em 10/12: ~1 req/s,
+# a 4ª consulta seguida já volta 429). Este ritmo serializa as requisições de
+# todas as threads do app (emissão + painel + PDF em segundo plano).
+RITMO_MINIMO_S = 1.2
+_ritmo_trava = threading.Lock()
+_ritmo_ultimo = 0.0
+
+
+def _respeitar_ritmo() -> None:
+    global _ritmo_ultimo
+    with _ritmo_trava:
+        espera = RITMO_MINIMO_S - (time.monotonic() - _ritmo_ultimo)
+        if espera > 0:
+            time.sleep(espera)
+        _ritmo_ultimo = time.monotonic()
 
 
 class ErroGNRE(RuntimeError):
@@ -138,41 +158,11 @@ class ConfigGNRE:
     uf_autor: str = "42"
 
 
-def _senha_certificado(bruto: dict, tolerar_ausencia: bool = False) -> str:
-    senha = os.environ.get("GNRE_PFX_SENHA")
-    if senha:
-        return str(senha)
-    protegida = bruto.get("senha_protegida")
-    if protegida:
-        try:
-            return revelar(str(protegida))
-        except ErroSeguranca as erro:
-            raise ErroGNRE(
-                f"Não foi possível ler a senha protegida do certificado ({erro}). "
-                "Abra o aplicativo e use 'Atualizar certificado'."
-            ) from erro
-    if bruto.get("senha"):
-        return str(bruto["senha"])
-    if tolerar_ausencia:
-        # Máquina nova: a senha é digitada uma vez em 'Certificado digital'.
-        return ""
-    raise ErroGNRE(
-        "Senha do certificado ausente. Use 'Atualizar certificado' no aplicativo "
-        "ou defina GNRE_PFX_SENHA."
-    )
+def _ler_config_bruto(caminho: Path) -> dict:
+    return json.loads(caminho.read_text(encoding="utf-8")) if caminho.exists() else {}
 
 
-def salvar_certificado_config(
-    caminho_config: str | Path,
-    caminho_pfx: str | Path,
-    senha: str,
-) -> Path:
-    """Grava o novo PFX e protege a senha com o DPAPI do Windows."""
-    caminho = Path(caminho_config).resolve()
-    bruto = json.loads(caminho.read_text(encoding="utf-8")) if caminho.exists() else {}
-    bruto["pfx_path"] = str(Path(caminho_pfx).resolve())
-    bruto.pop("senha", None)
-    bruto["senha_protegida"] = proteger(senha)
+def _gravar_config_bruto(caminho: Path, bruto: dict) -> None:
     temporario = caminho.with_name(caminho.name + ".tmp")
     try:
         temporario.write_text(
@@ -190,6 +180,171 @@ def salvar_certificado_config(
             temporario.unlink()
         except OSError:
             pass
+
+
+def _certificados_do_config(bruto: dict) -> list[dict]:
+    """Certificados guardados; o formato antigo (um só) vira uma lista."""
+    itens = bruto.get("certificados")
+    if isinstance(itens, list):
+        lista = [
+            dict(item)
+            for item in itens
+            if isinstance(item, dict) and item.get("pfx_path")
+        ]
+        if lista:
+            return lista
+    if bruto.get("pfx_path"):
+        legado: dict = {"pfx_path": str(bruto["pfx_path"])}
+        if bruto.get("senha_protegida"):
+            legado["senha_protegida"] = bruto["senha_protegida"]
+        elif bruto.get("senha"):
+            legado["senha"] = bruto["senha"]
+        return [legado]
+    return []
+
+
+def _indice_certificado_ativo(bruto: dict, total: int) -> int:
+    if total <= 0:
+        return 0
+    try:
+        indice = int(bruto.get("certificado_ativo", 0))
+    except (TypeError, ValueError):
+        indice = 0
+    return indice if 0 <= indice < total else 0
+
+
+def _senha_da_entrada(entrada: dict, tolerar_ausencia: bool = False) -> str:
+    protegida = entrada.get("senha_protegida")
+    if protegida:
+        try:
+            return revelar(str(protegida))
+        except ErroSeguranca as erro:
+            raise ErroGNRE(
+                f"Não foi possível ler a senha protegida do certificado ({erro}). "
+                "Abra o aplicativo e defina a senha em 'Certificado digital'."
+            ) from erro
+    if entrada.get("senha"):
+        return str(entrada["senha"])
+    if tolerar_ausencia:
+        # Máquina nova: a senha é digitada uma vez em 'Certificado digital'.
+        return ""
+    raise ErroGNRE(
+        "Senha do certificado ausente. Use 'Certificado digital' no aplicativo "
+        "ou defina GNRE_PFX_SENHA."
+    )
+
+
+def _senha_certificado(bruto: dict, tolerar_ausencia: bool = False) -> str:
+    senha = os.environ.get("GNRE_PFX_SENHA")
+    if senha:
+        return str(senha)
+    certificados = _certificados_do_config(bruto)
+    entrada = (
+        certificados[_indice_certificado_ativo(bruto, len(certificados))]
+        if certificados
+        else {}
+    )
+    return _senha_da_entrada(entrada, tolerar_ausencia)
+
+
+def salvar_certificado_config(
+    caminho_config: str | Path,
+    caminho_pfx: str | Path,
+    senha: str,
+    cnpj: str = "",
+    razao: str = "",
+    ativar: bool = True,
+) -> Path:
+    """Guarda (ou atualiza) um certificado; a senha fica protegida pelo DPAPI."""
+    caminho = Path(caminho_config).resolve()
+    bruto = _ler_config_bruto(caminho)
+    lista = _certificados_do_config(bruto)
+    pfx = str(Path(caminho_pfx).resolve())
+    chave = os.path.normcase(pfx)
+    indice = None
+    entrada = None
+    for posicao, item in enumerate(lista):
+        alvo = str(item.get("pfx_path") or "")
+        if alvo and os.path.normcase(str(Path(alvo).resolve())) == chave:
+            indice, entrada = posicao, item
+            break
+    if entrada is None:
+        entrada = {"pfx_path": pfx}
+        lista.append(entrada)
+        indice = len(lista) - 1
+    entrada.pop("senha", None)
+    entrada["senha_protegida"] = proteger(senha)
+    if cnpj:
+        entrada["cnpj"] = str(cnpj)
+    if razao:
+        entrada["razao"] = str(razao)
+    bruto["certificados"] = lista
+    if ativar:
+        bruto["certificado_ativo"] = indice
+    ativo = _indice_certificado_ativo(bruto, len(lista))
+    ativa_entrada = lista[ativo]
+    bruto["pfx_path"] = str(ativa_entrada.get("pfx_path") or pfx)
+    if ativa_entrada.get("senha_protegida"):
+        bruto["senha_protegida"] = ativa_entrada["senha_protegida"]
+    bruto.pop("senha", None)
+    _gravar_config_bruto(caminho, bruto)
+    return caminho
+
+
+def certificados_guardados(caminho_config: str | Path = "config.json") -> list[dict]:
+    """Certificados salvos para o seletor do app (sem senha)."""
+    caminho = Path(caminho_config).resolve()
+    if not caminho.exists():
+        return []
+    bruto = _ler_config_bruto(caminho)
+    lista = _certificados_do_config(bruto)
+    ativo = _indice_certificado_ativo(bruto, len(lista))
+    return [
+        {
+            "indice": posicao,
+            "pfx_path": str(item.get("pfx_path") or ""),
+            "nome": Path(str(item.get("pfx_path") or "")).name,
+            "cnpj": str(item.get("cnpj") or ""),
+            "razao": str(item.get("razao") or ""),
+            "ativo": posicao == ativo,
+        }
+        for posicao, item in enumerate(lista)
+    ]
+
+
+def senha_guardada(caminho_config: str | Path, indice: int) -> str:
+    """Senha do certificado salvo (usada pelo app para validar o PFX)."""
+    caminho = Path(caminho_config).resolve()
+    bruto = _ler_config_bruto(caminho)
+    lista = _certificados_do_config(bruto)
+    if not 0 <= indice < len(lista):
+        return ""
+    return _senha_da_entrada(lista[indice], tolerar_ausencia=True)
+
+
+def usar_certificado(caminho_config: str | Path, indice: int) -> Path:
+    """Marca um dos certificados salvos como o ativo do aplicativo."""
+    caminho = Path(caminho_config).resolve()
+    bruto = _ler_config_bruto(caminho)
+    lista = _certificados_do_config(bruto)
+    if not 0 <= indice < len(lista):
+        raise ErroGNRE(
+            "O certificado selecionado não está mais na lista; "
+            "abra 'Certificado digital' e salve novamente."
+        )
+    entrada = lista[indice]
+    pfx = str(entrada.get("pfx_path") or "")
+    if not Path(pfx).exists():
+        raise ErroGNRE(f"Arquivo do certificado não encontrado: {pfx}")
+    bruto["certificados"] = lista
+    bruto["certificado_ativo"] = indice
+    bruto["pfx_path"] = pfx
+    if entrada.get("senha_protegida"):
+        bruto["senha_protegida"] = entrada["senha_protegida"]
+    else:
+        bruto.pop("senha_protegida", None)
+    bruto.pop("senha", None)
+    _gravar_config_bruto(caminho, bruto)
     return caminho
 
 
@@ -208,11 +363,17 @@ def carregar_config(
         return destino if destino.is_absolute() else (base / destino)
 
     senha = _senha_certificado(bruto, tolerar_sem_senha)
-    if not bruto.get("pfx_path"):
+    certificados = _certificados_do_config(bruto)
+    if certificados:
+        ativo = _indice_certificado_ativo(bruto, len(certificados))
+        pfx_bruto = certificados[ativo].get("pfx_path")
+    else:
+        pfx_bruto = bruto.get("pfx_path")
+    if not pfx_bruto:
         raise ErroGNRE("Informe 'pfx_path' no config.json.")
 
     return ConfigGNRE(
-        caminho_pfx=resolver(bruto.get("pfx_path"), ""),
+        caminho_pfx=resolver(pfx_bruto, ""),
         senha=str(senha),
         ambiente=str(bruto.get("ambiente", "2")),
         pasta_saida=resolver(bruto.get("pasta_saida"), "guias"),
@@ -293,14 +454,17 @@ def _ler_cache(caminho: Path, horas: int) -> dict | None:
 
 def _gravar_cache(caminho: Path, config: dict) -> None:
     caminho.parent.mkdir(parents=True, exist_ok=True)
-    caminho.write_text(
-        json.dumps(
-            {"obtido_em": datetime.now().isoformat(timespec="seconds"), "config": config},
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
+    conteudo = json.dumps(
+        {"obtido_em": datetime.now().isoformat(timespec="seconds"), "config": config},
+        ensure_ascii=False,
+        indent=2,
     )
+    temporario = caminho.with_name(caminho.name + ".tmp")
+    with temporario.open("w", encoding="utf-8") as arquivo:
+        arquivo.write(conteudo)
+        arquivo.flush()
+        os.fsync(arquivo.fileno())
+    os.replace(temporario, caminho)
 
 
 def normalizar_config_uf(xml_bytes: bytes, uf: str, receita: str) -> dict:
@@ -343,6 +507,13 @@ def normalizar_config_uf(xml_bytes: bytes, uf: str, receita: str) -> dict:
         for no_tipo in _findall(_find(alvo, "tiposDocumentosOrigem"), "tipoDocumentoOrigem")
     ]
 
+    detalhamentos = [
+        {"codigo": _texto(no_det, "codigo"), "descricao": _texto(no_det, "descricao")}
+        for no_det in _findall(
+            _find(alvo, "detalhamentosReceita"), "detalhamentoReceita"
+        )
+    ]
+
     return {
         "uf": _texto(root, "uf") or uf,
         "ambiente": _texto(root, "ambiente"),
@@ -359,8 +530,14 @@ def normalizar_config_uf(xml_bytes: bytes, uf: str, receita: str) -> dict:
             "exige_parcela": _booleano(_texto(alvo, "exigeParcela")),
             "exige_produto": _booleano(_texto(alvo, "exigeProduto")),
             "exige_campos_adicionais": _booleano(_texto(alvo, "exigeCamposAdicionais")),
+            "exige_documento_origem": (
+                _booleano(_texto(alvo, "exigeDocumentoOrigem"))
+                if _find(alvo, "exigeDocumentoOrigem") is not None
+                else None
+            ),
             "valor_exigido": _texto(alvo, "valorExigido"),
             "tipos_documento": tipos,
+            "detalhamentos": detalhamentos,
             "campos_adicionais": campos,
             "tipos_gnre": [_texto(no, "tipoGnre") for no in _findall(_find(alvo, "tiposGnre"), "tipoGnre")],
             "aceita_pix": _booleano(_texto(alvo, "aceitaPgPix")),
@@ -385,39 +562,69 @@ def montar_regras(
 
     receita = str(local.get("receita") or "100030")
     detalhamento = local.get("detalhamento")
+    if ambiente == "1" and local.get("detalhamento_producao"):
+        detalhamento = local["detalhamento_producao"]
     tipo_preferido = str(local.get("documento_tipo_preferido") or "07")
 
     if live and live_receita.get("codigo") != receita:
         raise ErroGNRE(f"Configuração online da UF {uf} não contém a receita {receita}.")
 
-    aceitos = list(live_receita.get("tipos_documento") or fallback.get("tipos_documento") or [])
-    padrao_documento = False
+    exige_documento = live_receita.get("exige_documento_origem")
+    aceitos = list(live_receita.get("tipos_documento") or [])
     if not aceitos:
-        aceitos = ["07", "10", "08", "01"]
-        padrao_documento = True
+        # Algumas UFs não listam os tipos de documento no configuf; nesse caso
+        # vale a definição local (RJ usa o tipo 21, "Conhecimento de Transporte").
+        locais_tipos = list(fallback.get("tipos_documento") or [])
+        if locais_tipos:
+            aceitos = locais_tipos
+            exige_documento = bool(fallback.get("exige_documento_origem", True))
+    if exige_documento is None:
+        exige_documento = bool(fallback.get("exige_documento_origem", True))
 
-    if tipo_preferido in aceitos:
-        documento_tipo = tipo_preferido
+    padrao_documento = False
+    documento_tipo = ""
+    if not exige_documento:
+        aceitos = []
     else:
-        # 07 = CT-e (número), 21 = conhecimento de transporte (número) e
-        # 23 = chave do CT-e. 22 é chave de NF-e e não serve para o CT-e.
-        documento_tipo = next(
-            (tipo for tipo in ("07", "21", "23") if tipo in aceitos),
-            aceitos[0],
-        )
-    if not padrao_documento and documento_tipo not in {"07", "21", "23"}:
-        raise ErroGNRE(
-            f"A UF {uf} não aceita CT-e (tipos 07/21/23) na receita {receita}; "
-            f"tipos aceitos: {', '.join(aceitos)}. Emita esta guia manualmente no portal GNRE."
-        )
+        if not aceitos:
+            aceitos = ["07", "10", "08", "01"]
+            padrao_documento = True
+
+        if tipo_preferido in aceitos:
+            documento_tipo = tipo_preferido
+        else:
+            # 07 = CT-e (número), 21 = conhecimento de transporte (número) e
+            # 23 = chave do CT-e. 22 é chave de NF-e e não serve para o CT-e.
+            documento_tipo = next(
+                (tipo for tipo in ("07", "21", "23") if tipo in aceitos),
+                aceitos[0],
+            )
+        if not padrao_documento and documento_tipo not in {"07", "21", "23"}:
+            raise ErroGNRE(
+                f"A UF {uf} não aceita CT-e (tipos 07/21/23) na receita {receita}; "
+                f"tipos aceitos: {', '.join(aceitos)}. Emita esta guia manualmente no portal GNRE."
+            )
 
     exige_detalhamento = bool(
         live_receita.get("exige_detalhamento", fallback.get("exige_detalhamento", False))
     )
+    opcoes = [
+        item
+        for item in (live_receita.get("detalhamentos") or [])
+        if item.get("codigo")
+    ]
+    if exige_detalhamento and not detalhamento and len(opcoes) == 1:
+        # Uma única opção no portal: não há o que escolher.
+        detalhamento = str(opcoes[0]["codigo"])
     if exige_detalhamento and not detalhamento:
+        lista = "; ".join(
+            f"{item['codigo']} ({item.get('descricao') or 'sem descrição'})"
+            for item in opcoes
+        )
         raise ErroGNRE(
-            f"A UF {uf} exige detalhamento da receita {receita}, mas não há código configurado "
-            "em regras_uf.json. Consulte o portal GNRE antes de emitir."
+            f"A UF {uf} exige detalhamento da receita {receita}"
+            + (f". Opções no portal: {lista}." if lista else ".")
+            + " Informe o código em regras_uf.json antes de emitir."
         )
     if bool(live_receita.get("exige_produto")):
         raise ErroGNRE(
@@ -453,6 +660,11 @@ def montar_regras(
 
     convenio = local.get("convenio") or (convenios or {}).get(uf)
     avisos = []
+    if not exige_documento:
+        avisos.append(
+            f"A UF {uf} não usa documento de origem nesta receita; a guia vai sem "
+            "o campo 'documentoOrigem'."
+        )
     if padrao_documento:
         avisos.append(
             f"A UF {uf} não informou os tipos de documento aceitos; usando o tipo "
@@ -629,8 +841,12 @@ def _data_br(valor: str | None) -> str:
         return str(valor or "")
 
 
-def _documento_origem(dados: DadosCTe, regras: RegrasUF, numero_documento: str | None) -> str:
+def _documento_origem(
+    dados: DadosCTe, regras: RegrasUF, numero_documento: str | None
+) -> str | None:
     tipo = regras.documento_tipo
+    if not tipo:
+        return None
     if tipo in {"07", "21"}:
         return dados.numero
     if tipo == "23":
@@ -670,7 +886,7 @@ def montar_lote(
         raise ErroGNRE("Valor de ICMS inválido para emissão da GNRE.")
 
     documento = _documento_origem(dados, regras, numero_documento)
-    if not documento:
+    if regras.documento_tipo and not documento:
         raise ErroGNRE("Número do documento de origem vazio.")
 
     municipio = somente_digitos(contribuinte.municipio)[-5:]
@@ -733,7 +949,8 @@ def montar_lote(
     no(item, "receita", regras.receita)
     if regras.detalhamento:
         no(item, "detalhamentoReceita", regras.detalhamento)
-    no(item, "documentoOrigem", documento, tipo=regras.documento_tipo)
+    if regras.documento_tipo:
+        no(item, "documentoOrigem", documento, tipo=regras.documento_tipo)
     if regras.exige_periodo_referencia:
         referencia = no(item, "referencia")
         no(referencia, "periodo", "0")
@@ -819,6 +1036,7 @@ def montar_lote(
     resumo = {
         "uf_favorecida": favorecida,
         "receita": regras.receita,
+        "detalhamento": regras.detalhamento,
         "documento_tipo": regras.documento_tipo,
         "documento_origem": documento,
         "valor": _valor(dados.valor_icms),
@@ -873,6 +1091,12 @@ def _schema_lote(caminho: str, _mtime: float):
 # ---------------------------------------------------------------------------
 # cliente SOAP
 # ---------------------------------------------------------------------------
+
+
+def _pagina_de_erro_html(corpo: str) -> bool:
+    """Página HTML de erro do WebSphere no lugar da resposta do serviço."""
+    inicio = corpo.lstrip().lower()[:300]
+    return "srve0255e" in inicio or inicio.startswith(("<html", "<!doctype", "<h1>"))
 
 
 def _verificar_fault(xml_bytes: bytes) -> None:
@@ -944,7 +1168,9 @@ class ClienteGNRE:
         tentativas: int = 1,
         repetir_timeout: bool = True,
         timeout: int | None = None,
+        ritmo: bool = True,
     ) -> bytes:
+        global _ritmo_ultimo
         if self._pem is None or self._sessao is None:
             raise ErroGNRE("Cliente GNRE usado fora do contexto 'with'.")
 
@@ -964,6 +1190,15 @@ class ClienteGNRE:
         action = f"http://www.gnre.pe.gov.br/webservice/{servico}/{acao}"
 
         for tentativa in range(1, tentativas + 1):
+            if ritmo:
+                _respeitar_ritmo()
+            else:
+                # Corrida entre certificados: o 429 é por CNPJ, então duas
+                # chamadas simultâneas com certificados diferentes são seguras
+                # (medido em 10/12). O carimbo é atualizado para o próximo
+                # envio real continuar respeitando o ritmo de 1,2 s.
+                with _ritmo_trava:
+                    _ritmo_ultimo = time.monotonic()
             inicio = time.monotonic()
             try:
                 resposta = self._sessao.post(
@@ -999,16 +1234,18 @@ class ClienteGNRE:
             )
             # 502/503 são rejeições do portal antes do processamento; 504 não é
             # conclusivo quando o envio cria obrigação fiscal, então não repetimos.
-            # 429 (limite de requisições) também só é repetido em leitura.
-            indisponivel = (
-                {502, 503} if not repetir_timeout else {502, 503, 504, 429}
-            )
-            if resposta.status_code in indisponivel and tentativa < tentativas:
+            # 429 é só o limitador de rajada do servidor: repetir é seguro (na
+            # recepção o lote nem chega ao serviço; se chegou, o portal deduplica
+            # por CT-e e devolve o mesmo recibo). Ver incidente 4467 de 10/12.
+            indisponivel = {502, 503} if not repetir_timeout else {502, 503, 504}
+            if (
+                resposta.status_code == 429 or resposta.status_code in indisponivel
+            ) and tentativa < tentativas:
                 espera = 3
                 if resposta.status_code == 429:
                     try:
                         espera = min(
-                            30, max(3, int(resposta.headers.get("Retry-After", "5")))
+                            15, max(4, int(resposta.headers.get("Retry-After", "5")))
                         )
                     except (TypeError, ValueError):
                         espera = 5
@@ -1023,6 +1260,23 @@ class ClienteGNRE:
             break
 
         if resposta.status_code != 200:
+            if resposta.status_code in {502, 503, 504} or _pagina_de_erro_html(
+                resposta.text or ""
+            ):
+                # O WebSphere, quando o serviço está fora, devolve uma página
+                # HTML (SRVE0255E) até com status 404 — não é o 404 de lote
+                # morto (esse vem como Fault XML com HTTP 200). Tratar como
+                # lote morto acionaria o robô do site e duplicaria a guia.
+                raise ErroGNRE(
+                    "O site do GNRE está fora do ar "
+                    f"(HTTP {resposta.status_code} em {servico}). "
+                    "Tente de novo em alguns minutos."
+                )
+            if resposta.status_code == 429:
+                raise ErroGNRE(
+                    "O portal do GNRE limitou as requisições (HTTP 429). "
+                    "Nada foi emitido; aguarde alguns segundos e tente de novo."
+                )
             raise ErroGNRE(
                 f"{servico} retornou HTTP {resposta.status_code}: "
                 f"{resposta.text[:500] or 'sem corpo'}"
@@ -1037,6 +1291,7 @@ class ClienteGNRE:
         receita: str = "100030",
         timeout: int | None = None,
         tentativas: int = 2,
+        ritmo: bool = True,
     ) -> dict:
         payload = (
             f'<TConsultaConfigUf xmlns="{NS}">'
@@ -1046,7 +1301,12 @@ class ClienteGNRE:
             "</TConsultaConfigUf>"
         )
         xml = self._post(
-            "GnreConfigUF", "consultar", payload, tentativas=tentativas, timeout=timeout
+            "GnreConfigUF",
+            "consultar",
+            payload,
+            tentativas=tentativas,
+            timeout=timeout,
+            ritmo=ritmo,
         )
         return normalizar_config_uf(xml, uf.upper(), receita)
 
@@ -1115,12 +1375,15 @@ class ClienteGNRE:
         )
         # O laço de consulta já repete em caso de falha; aqui basta uma tentativa
         # para não somar dois timeouts longos seguidos. Consulta é leitura pura,
-        # então vale falhar rápido para o laço tentar de novo.
+        # então vale falhar rápido para o laço tentar de novo. Buscar o PDF pode
+        # ser mais lento no portal; a consulta de situação responde em <1 s.
         xml = self._post(
             "GnreResultadoLote",
             "consultar",
             payload,
-            timeout=timeout if timeout is not None else min(self.timeout, 60),
+            timeout=timeout
+            if timeout is not None
+            else min(self.timeout, 45 if incluir_pdf else 30),
         )
         try:
             return analisar_resultado(xml)
@@ -1153,6 +1416,11 @@ def analisar_recepcao(xml_bytes: bytes) -> dict:
             "102": (
                 " O CNPJ do emitente não está habilitado para o WebService neste ambiente; "
                 "solicite 'Uso do WebService' no portal GNRE (Automação) para esse CNPJ."
+            ),
+            "197": (
+                " O portal recusou o recebimento do lote. Em homologação normalmente é o "
+                "CNPJ sem 'Uso do WebService' habilitado nesse ambiente; em produção costuma "
+                "ser instabilidade do portal — tente novamente em instantes."
             ),
         }.get(situacao["codigo"], "")
         raise ErroGNRE(
@@ -1219,14 +1487,19 @@ def analisar_resultado(xml_bytes: bytes) -> dict:
         emitente = _find(no_guia, "contribuinteEmitente")
         item = _find(_find(no_guia, "itensGNRE"), "item")
         documento = _find(item, "documentoOrigem")
-        informacoes = " | ".join(
+        referencia = _find(item, "referencia")
+        mes = _texto(referencia, "mes").strip()
+        ano = _texto(referencia, "ano").strip()
+        periodo = f"{mes.zfill(2)}/{ano}" if mes and ano else ""
+        informacoes_linhas = [
             texto
             for texto in (
                 _texto(no_info, "informacao")
                 for no_info in _findall(_find(no_guia, "informacoesComplementares"), "informacao")
             )
             if texto
-        )
+        ]
+        informacoes = " | ".join(informacoes_linhas)
         guias.append(
             {
                 "codigo": codigo_guia,
@@ -1245,14 +1518,17 @@ def analisar_resultado(xml_bytes: bytes) -> dict:
                     "municipio": _texto(emitente, "municipio"),
                     "uf": _texto(emitente, "uf"),
                     "cep": _texto(emitente, "cep"),
+                    "telefone": _texto(emitente, "telefone"),
                 },
                 "receita": _texto(item, "receita"),
                 "documento_origem": _texto(item, "documentoOrigem"),
                 "documento_tipo": documento.get("tipo", "") if documento is not None else "",
+                "periodo_referencia": periodo,
                 "data_vencimento": _texto(item, "dataVencimento"),
                 "data_pagamento": _texto(no_guia, "dataPagamento"),
                 "data_limite_pagamento": _texto(no_guia, "dataLimitePagamento"),
                 "informacoes": informacoes,
+                "informacoes_linhas": informacoes_linhas,
                 "qrcode": _texto(no_guia, "qrcodePayload"),
             }
         )
@@ -1434,6 +1710,7 @@ def registrar_divergencias(
     resultado.guia_divergente = True
     resultado.divergencias = list(divergencias)
     resultado.sucesso = False
+    resultado.falha_origem = "dados"
     for linha in divergencias:
         registrar(f"CONFERÊNCIA REPROVADA: {linha}")
     resultado.avisos.append(
@@ -1476,6 +1753,66 @@ def _resultado_salvo(
     return dados, arquivo
 
 
+def _situacao_gravada(pasta_saida: Path, recibo: str, ambiente: str) -> str:
+    """Última situação gravada em disco para o recibo ('' quando desconhecida)."""
+    recibo = somente_digitos(recibo)
+    if not recibo:
+        return ""
+    achados: list[tuple[float, str]] = []
+    for arquivo in pasta_saida.glob("*.xml"):
+        try:
+            root = ET.fromstring(arquivo.read_bytes())
+        except (OSError, ET.ParseError):
+            continue
+        if _texto(root, "numeroRecibo") != recibo:
+            continue
+        if _texto(root, "ambiente") != ambiente:
+            continue
+        codigo = _texto(root, "codigo")
+        if codigo:
+            achados.append((arquivo.stat().st_mtime, codigo))
+    if not achados:
+        return ""
+    return max(achados, key=lambda item: item[0])[1]
+
+
+def _pode_enviar_lote_novo(
+    config: "ConfigGNRE",
+    recibo: str,
+    ambiente: str,
+    registrar: Callable[[str], None],
+) -> bool:
+    """Recibo criado por outro certificado (603): libera um lote novo?
+
+    Só libera quando o recibo anterior não tem guia válida nem está pendente;
+    pendente ou concluído bloqueia para não duplicar a GNRE.
+    """
+    salvo = _resultado_salvo(config.pasta_saida, recibo, ambiente)
+    if salvo is not None:
+        dados, _arquivo = salvo
+        codigo = str((dados.get("situacao") or {}).get("codigo") or "")
+        if codigo in CODIGOS_CONCLUIDOS and guias_pagaveis(dados.get("guias") or []):
+            registrar(
+                f"O recibo {recibo} já tem guia emitida por outro certificado; "
+                "use esse certificado em 'Certificado digital' para imprimi-la."
+            )
+            return False
+    codigo = _situacao_gravada(config.pasta_saida, recibo, ambiente)
+    if codigo in CODIGOS_PENDENTES:
+        registrar(
+            f"O recibo {recibo} pertence a outro certificado e o portal ainda o "
+            "considera em processamento; aguardando a conclusão (confira com esse "
+            "certificado) antes de enviar um lote novo."
+        )
+        return False
+    registrar(
+        f"O recibo {recibo} pertence a outro certificado e não gerou guia "
+        f"({codigo or 'situação desconhecida'}); enviando um lote novo com o "
+        "certificado atual."
+    )
+    return True
+
+
 # ---------------------------------------------------------------------------
 # orquestração
 # ---------------------------------------------------------------------------
@@ -1503,6 +1840,10 @@ class ResultadoEmissao:
     guia_divergente: bool = False
     divergencias: list[str] = field(default_factory=list)
     validacao: dict | None = None
+    falha_origem: str = ""  # "portal", "certificado" ou "dados"
+    numero_controle: str = ""
+    linha_digitavel: str = ""
+    valor: str = ""
 
     def resumo(self) -> str:
         linhas = [f"Ambiente: {NOME_AMBIENTE.get(self.ambiente, self.ambiente)}"]
@@ -1518,7 +1859,12 @@ class ResultadoEmissao:
                 [
                     f"UF favorecida: {r['uf_favorecida']}",
                     f"Contribuinte: {detalhe_contribuinte} ({identificacao})",
-                    f"Receita: {r['receita']} - documento tipo {r['documento_tipo']}: {r['documento_origem']}",
+                    f"Receita: {r['receita']} - "
+                    + (
+                        f"documento tipo {r['documento_tipo']}: {r['documento_origem']}"
+                        if r.get("documento_tipo")
+                        else "sem documento de origem"
+                    ),
                     f"Valor: R$ {r['valor'].replace('.', ',')}",
                     f"Vencimento: {_data_br(r['data_vencimento'])}"
                     f" - pagamento: {_data_br(r['data_pagamento'])}",
@@ -1656,57 +2002,178 @@ def _regras_locais_completas(locais: dict, uf: str, ambiente: str) -> bool:
 # índice de guias já emitidas por CT-e (proteção contra duplicidade)
 # ---------------------------------------------------------------------------
 
+# Emissão, painel de acompanhamento e robô atualizam o mesmo arquivo; sem a
+# trava um read-modify-write concorrente apagava entradas (guarda de duplicata).
+_INDICE_TRAVA = threading.RLock()
 
-def _ler_indice(config: ConfigGNRE) -> dict:
+
+class ErroIndiceCorrompido(ErroGNRE):
+    """O histórico de guias existe mas não pode ser lido com segurança."""
+
+
+def _quarentena_indice(caminho: Path) -> None:
+    try:
+        alvo = caminho.with_name(
+            f"{caminho.name}.corrupt-{datetime.now():%Y%m%d-%H%M%S}"
+        )
+        os.replace(caminho, alvo)
+    except OSError:
+        pass
+
+
+def ler_indice_guias(config: ConfigGNRE, tolerante: bool = False) -> dict:
+    """Lê o índice; usa o .bak se o arquivo principal estiver corrompido.
+
+    Sem backup válido, ``tolerante=False`` levanta ErroIndiceCorrompido para a
+    emissão falhar fechada (melhor bloquear do que arriscar guia duplicada).
+    ``tolerante=True`` devolve {} e preserva o arquivo quebrado em quarentena.
+    """
     caminho = config.indice_guias
     if caminho is None or not caminho.exists():
         return {}
-    try:
-        bruto = json.loads(caminho.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    with _INDICE_TRAVA:
+        try:
+            bruto = json.loads(caminho.read_text(encoding="utf-8"))
+            if not isinstance(bruto, dict):
+                raise ValueError("índice não é um objeto JSON")
+            return bruto
+        except (OSError, ValueError):
+            backup = caminho.with_name(caminho.name + ".bak")
+            if backup.exists():
+                try:
+                    bruto = json.loads(backup.read_text(encoding="utf-8"))
+                    if isinstance(bruto, dict):
+                        _quarentena_indice(caminho)
+                        _gravar_indice_travado(caminho, bruto)
+                        return bruto
+                except (OSError, ValueError):
+                    pass
+            _quarentena_indice(caminho)
+            if tolerante:
+                return {}
+            raise ErroIndiceCorrompido(
+                "O histórico de guias está ilegível e não há backup válido "
+                f"({caminho.name}). O arquivo quebrado foi preservado com a extensão "
+                ".corrupt- e, para não arriscar uma guia duplicada, a emissão foi "
+                f"bloqueada. Restaure {caminho.name}.bak ou um backup da pasta "
+                f"{caminho.parent} e tente novamente."
+            )
+
+
+def _gravar_indice_travado(caminho: Path, dados: dict) -> None:
+    """Gravação atômica com fsync; o .bak espelha sempre a versão mais nova.
+
+    O backup precisa conter as últimas guias registradas: restaurar uma versão
+    antiga esconderia um CT-e já emitido e abriria caminho para duplicata.
+    """
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    conteudo = json.dumps(dados, ensure_ascii=False, indent=2) + "\n"
+    temporario = caminho.with_name(caminho.name + ".tmp")
+    with temporario.open("w", encoding="utf-8") as arquivo:
+        arquivo.write(conteudo)
+        arquivo.flush()
+        os.fsync(arquivo.fileno())
+    backup = caminho.with_name(caminho.name + ".bak")
+    temporario_bak = backup.with_name(backup.name + ".tmp")
+    with temporario_bak.open("w", encoding="utf-8") as arquivo:
+        arquivo.write(conteudo)
+        arquivo.flush()
+        os.fsync(arquivo.fileno())
+    os.replace(temporario_bak, backup)
+    os.replace(temporario, caminho)
+
+
+def gravar_indice_guias(config: ConfigGNRE, dados: dict) -> None:
+    caminho = config.indice_guias
+    if caminho is None:
+        return
+    with _INDICE_TRAVA:
+        _gravar_indice_travado(caminho, dados)
+
+
+def atualizar_indice_guias(config: ConfigGNRE, mutador, tolerante: bool = True) -> dict:
+    """Lê, altera e grava o índice sob a mesma trava (sem lost update)."""
+    caminho = config.indice_guias
+    if caminho is None:
         return {}
-    return bruto if isinstance(bruto, dict) else {}
+    with _INDICE_TRAVA:
+        dados = ler_indice_guias(config, tolerante=tolerante)
+        resultado = mutador(dados)
+        if resultado is not False:
+            _gravar_indice_travado(caminho, dados)
+        return dados
 
 
 def _recibo_do_indice(config: ConfigGNRE, chave: str, ambiente: str) -> str | None:
-    """Recibo registrado para este CT-e, mesmo que a pasta de saída tenha mudado."""
-    item = _ler_indice(config).get(f"{ambiente}:{chave}") or {}
+    """Recibo registrado para este CT-e, mesmo que a pasta de saída tenha mudado.
+
+    Corre no envio: índice ilegível levanta ErroIndiceCorrompido (falha fechada).
+    """
+    item = ler_indice_guias(config).get(f"{ambiente}:{chave}") or {}
     recibo = somente_digitos(str(item.get("recibo") or ""))
     return recibo or None
 
 
-def _registrar_no_indice(
-    config: ConfigGNRE,
-    ambiente: str,
-    chave: str,
-    uf: str,
-    recibo: str,
-    guia: dict,
-) -> None:
-    caminho = config.indice_guias
-    if caminho is None or not chave or not recibo:
-        return
-    dados = _ler_indice(config)
-    registro = {
-        "chave": chave,
-        "ambiente": ambiente,
-        "uf": uf,
-        "recibo": recibo,
-        "numero_controle": str(guia.get("numero") or ""),
-        "linha_digitavel": str(guia.get("linha_digitavel") or ""),
-        "valor": str(guia.get("valor") or ""),
-        "data_vencimento": str(guia.get("data_vencimento") or ""),
-        "emitida_em": datetime.now().isoformat(timespec="seconds"),
-    }
-    chave_indice = f"{ambiente}:{chave}"
-    if dados.get(chave_indice) == registro:
-        return
-    dados[chave_indice] = registro
-    try:
-        _salvar(caminho, json.dumps(dados, ensure_ascii=False, indent=2) + "\n")
-    except OSError as erro:
-        # O índice é uma proteção extra; a pasta de saída continua sendo a fonte.
-        print(f"Aviso: não foi possível gravar {caminho.name}: {erro}", file=sys.stderr)
+ROTULO_ORIGEM = {
+    "portal": "PORTAL GNRE",
+    "certificado": "CERTIFICADO",
+    "dados": "DADOS",
+}
+
+
+def rotular_falha(texto: str, origem: str) -> str:
+    """Antepõe a origem (PORTAL/CERTIFICADO/DADOS) à mensagem de falha."""
+    rotulo = ROTULO_ORIGEM.get(origem)
+    if not rotulo:
+        return texto
+    prefixo = f"{rotulo}: "
+    if texto.startswith(prefixo):
+        return texto
+    return prefixo + texto
+
+
+def classificar_falha(texto: str, erro: Exception | None = None) -> str:
+    """Diz se a falha é do portal, do certificado ou dos dados do CT-e/UF."""
+    if isinstance(erro, (ErroCTe, FileNotFoundError)):
+        return "dados"
+    baixo = texto.lower()
+    if "603" in texto or "(102" in texto or "102:" in texto or "101" in texto:
+        return "certificado"
+    if "certificado" in baixo and "invalid" in baixo:
+        return "certificado"
+    if any(
+        marca in baixo
+        for marca in (
+            "404",
+            "429",
+            "500",
+            "502",
+            "503",
+            "indispon",
+            "não respondeu",
+            "nao respondeu",
+            "sem resposta",
+            "portal",
+            "timeout",
+            "tempo esgotado",
+            "197",
+        )
+    ):
+        return "portal"
+    return "dados"
+
+
+def _erro_603(recibo: str, uf: str, cnpj_certificado: str) -> str:
+    return (
+        f"O recibo {recibo} foi recebido com outro certificado, e o CNPJ do "
+        f"certificado atual ({cnpj_certificado}) difere do que consta no recibo "
+        "(erro 603 — é do certificado, não do portal). O app tentou todos os "
+        "certificados guardados em 'Certificado digital' e nenhum gerou a guia "
+        "deste lote. Se o outro certificado ainda não está guardado, adicione-o "
+        "e emita de novo: o app envia um lote novo. Se o recibo já tiver guia, "
+        "ela só abre com o certificado que o criou; se o portal não liberar, "
+        f"peça a liberação do lote à SEFAZ (UF {uf})."
+    )
 
 
 def emitir_guia(
@@ -1725,12 +2192,22 @@ def emitir_guia(
     ao_receber: Callable[[str], None] | None = None,
     cert: Certificado | None = None,
     cliente: ClienteGNRE | None = None,
+    aguardar_segundos: float | None = None,
+    entregar_ao_painel: bool = False,
 ) -> ResultadoEmissao:
     if config is None:
         config = carregar_config()
     ambiente = str(ambiente or config.ambiente)
     if ambiente not in URLS:
         raise ErroGNRE("Ambiente deve ser '1' (produção) ou '2' (homologação).")
+    prazo_consulta = (
+        float(aguardar_segundos)
+        if aguardar_segundos and aguardar_segundos > 0
+        else float(POLL_PRAZO[ambiente])
+    )
+
+    def rotulo_prazo(segundos: float) -> str:
+        return f"{int(segundos)}s" if segundos < 120 else f"{int(segundos) // 60} min"
 
     def registrar(mensagem: str) -> None:
         if log:
@@ -1819,7 +2296,18 @@ def emitir_guia(
                             tentativas=1,
                         )
                     except ErroGNRE as erro:
-                        if "habilitada" in str(erro).lower():
+                        texto_erro = str(erro)
+                        baixo = texto_erro.lower()
+                        if "cnpj" in baixo and "habilitad" in baixo:
+                            # 102 já na consulta de regras: o CNPJ deste
+                            # certificado não pode emitir nesta UF. Marcar como
+                            # 102 para o app trocar de certificado antes de
+                            # enviar qualquer lote.
+                            raise ErroGNRE(
+                                f"{texto_erro} (102: CNPJ do certificado não "
+                                f"habilitado no WebService para {favorecida}.)"
+                            ) from erro
+                        if "habilitada" in baixo:
                             # Resposta definitiva do portal: a UF não usa GNRE aqui.
                             raise
                         live = (
@@ -1862,7 +2350,8 @@ def emitir_guia(
             resultado.regras = regras
             resultado.avisos.extend(regras.avisos)
             registrar(
-                f"Regras: receita {regras.receita}, documento tipo {regras.documento_tipo}, "
+                f"Regras: receita {regras.receita}, documento de origem "
+                f"{('tipo ' + regras.documento_tipo) if regras.documento_tipo else 'não usado'}, "
                 f"fonte {regras.fonte}."
             )
 
@@ -1871,6 +2360,12 @@ def emitir_guia(
             registrar(
                 f"Contribuinte da GNRE: {contribuinte.nome} (CNPJ {contribuinte.cnpj}, "
                 f"UF {contribuinte.uf or 'não informada'})."
+            )
+            # Os certificados Eskimo e Transreis são aceitos. Quando o CNPJ do
+            # certificado difere do contribuinte só registra o aviso: o portal
+            # pode devolver 603, mas não bloqueia o envio no app.
+            cert_divergente = emitir and (
+                somente_digitos(cert.cnpj) != somente_digitos(contribuinte.cnpj)
             )
 
             lote_xml, resumo_lote = montar_lote(
@@ -1931,6 +2426,14 @@ def emitir_guia(
             recibo_anterior = localizar_recibo_do_lote(
                 config.pasta_saida, dados.chave, ambiente, lote_xml
             ) or _recibo_do_indice(config, dados.chave, ambiente)
+            # Diagnóstico antes de qualquer geração: o status da UF separa
+            # problema da UF de problema do processamento (WS).
+            disponibilidade = None
+            if ambiente == "1":
+                disponibilidade = cliente.disponibilidade_uf(favorecida)
+                registrar(
+                    linha_disponibilidade(favorecida, disponibilidade)
+                )
             if recibo_anterior:
                 registrar(
                     f"Este CT-e já tem lote enviado (recibo {recibo_anterior}); "
@@ -1942,7 +2445,9 @@ def emitir_guia(
                     anterior = None
                     ultima_excecao: ErroGNRE | None = None
                     espera_consulta = limite_consulta
-                    prazo_consulta = time.monotonic() + (150 if ambiente == "1" else 120)
+                    prazo_tentativas = time.monotonic() + (
+                        150 if ambiente == "1" else 120
+                    )
                     for tentativa in range(1, 4):
                         if tentativa > 1:
                             registrar(
@@ -1958,104 +2463,95 @@ def emitir_guia(
                             )
                             break
                         except ErroGNRE as erro:
+                            if "603" in str(erro):
+                                raise
                             ultima_excecao = erro
                             registrar(
                                 f"Recibo anterior não respondeu em {espera_consulta}s "
                                 f"(tentativa {tentativa}/3)."
                             )
                             espera_consulta = min(espera_consulta + 30, 120)
-                        if time.monotonic() > prazo_consulta:
+                        if time.monotonic() > prazo_tentativas:
                             break
                     if anterior is None and ultima_excecao is not None:
                         raise ultima_excecao
                     if anterior is None:
                         raise ErroGNRE("Consulta do recibo anterior sem resposta.")
                 except ErroGNRE as erro:
-                    registrar(f"Recibo anterior não respondeu ({erro}).")
-                    resultado.numero_recibo = recibo_anterior
-                    salvo = _resultado_salvo(config.pasta_saida, recibo_anterior, ambiente)
-                    if salvo:
-                        dados_salvos, arquivo_salvo = salvo
-                        resultado.situacao = dados_salvos["situacao"]
-                        resultado.guias = dados_salvos["guias"]
-                        # Sem vencimento: a guia salva traz a data da emissão, que
-                        # pode não ser a do lote montado hoje.
-                        divergencias = conferir_guias(
-                            guias_pagaveis(resultado.guias),
-                            valor_esperado=resumo_lote.get("valor"),
-                            uf_esperada=favorecida,
-                            receita_esperada=regras.receita,
-                            cnpj_esperado=resumo_lote.get("cnpj"),
-                            chave_esperada=dados.chave,
+                    if "603" in str(erro) and _pode_enviar_lote_novo(
+                        config, recibo_anterior, ambiente, registrar
+                    ):
+                        pass  # o recibo anterior não tem guia: segue com lote novo
+                    else:
+                        registrar(f"Recibo anterior não respondeu ({erro}).")
+                        resultado.numero_recibo = recibo_anterior
+                        salvo = _resultado_salvo(
+                            config.pasta_saida, recibo_anterior, ambiente
                         )
-                        if divergencias:
-                            registrar_divergencias(resultado, divergencias, registrar)
-                            return resultado
-                        local = gerar_pdf_guia(
-                            config.pasta_saida / f"{base}_guia.pdf",
-                            guias_pagaveis(resultado.guias),
-                            recibo=recibo_anterior,
-                            municipio_nome=_municipio_emitente(dados),
+                        if salvo:
+                            dados_salvos, arquivo_salvo = salvo
+                            resultado.situacao = dados_salvos["situacao"]
+                            resultado.guias = dados_salvos["guias"]
+                            # Sem vencimento: a guia salva traz a data da emissão, que
+                            # pode não ser a do lote montado hoje.
+                            divergencias = conferir_guias(
+                                guias_pagaveis(resultado.guias),
+                                valor_esperado=resumo_lote.get("valor"),
+                                uf_esperada=favorecida,
+                                receita_esperada=regras.receita,
+                                cnpj_esperado=resumo_lote.get("cnpj"),
+                                chave_esperada=dados.chave,
+                            )
+                            if divergencias:
+                                registrar_divergencias(resultado, divergencias, registrar)
+                                return resultado
+                            local = gerar_pdf_guia(
+                                config.pasta_saida / f"{base}_guia.pdf",
+                                guias_pagaveis(resultado.guias),
+                                recibo=recibo_anterior,
+                                municipio_nome=_municipio_emitente(dados),
+                            )
+                            if local:
+                                resultado.pdf_path = local
+                                resultado.pdf_local = True
+                                resultado.sucesso = True
+                                resultado.avisos.append(
+                                    "O portal não respondeu à consulta do recibo agora; a guia "
+                                    "foi impressa a partir do retorno oficial salvo em "
+                                    f"{arquivo_salvo.name}."
+                                )
+                                registrar(f"Guia gerada localmente em {resultado.pdf_path}.")
+                                resultado.mensagens.append(
+                                    f"A guia do CT-e {dados.numero} já estava emitida (recibo "
+                                    f"{recibo_anterior}); nenhum lote novo foi enviado."
+                                )
+                                return resultado
+                        resultado.situacao = {
+                            "codigo": "",
+                            "descricao": "aguardando consulta do recibo",
+                        }
+                        resultado.falha_origem = "portal"
+                        resultado.avisos.append(
+                            "Já existe um lote idêntico enviado para este CT-e, mas o portal "
+                            f"não respondeu à consulta do recibo {recibo_anterior} agora."
                         )
-                        if local:
-                            resultado.pdf_path = local
-                            resultado.pdf_local = True
-                            resultado.sucesso = True
-                            resultado.avisos.append(
-                                "O portal não respondeu à consulta do recibo agora; a guia "
-                                "foi impressa a partir do retorno oficial salvo em "
-                                f"{arquivo_salvo.name}."
-                            )
-                            registrar(f"Guia gerada localmente em {resultado.pdf_path}.")
-                            resultado.mensagens.append(
-                                f"A guia do CT-e {dados.numero} já estava emitida (recibo "
-                                f"{recibo_anterior}); nenhum lote novo foi enviado."
-                            )
-                            return resultado
-                    resultado.situacao = {
-                        "codigo": "",
-                        "descricao": "aguardando consulta do recibo",
-                    }
-                    resultado.avisos.append(
-                        "Já existe um lote idêntico enviado para este CT-e, mas o portal "
-                        f"não respondeu à consulta do recibo {recibo_anterior} agora."
-                    )
-                    resultado.mensagens.append(
-                        "Nenhum lote novo foi enviado. Clique de novo em "
-                        "'Emitir guia' com o mesmo CT-e para consultar o "
-                        f"recibo {recibo_anterior} e obter a guia."
-                    )
-                    return resultado
+                        resultado.mensagens.append(
+                            "Nenhum lote novo foi enviado. Recibo "
+                            f"{recibo_anterior}: clique de novo em 'Emitir guia' "
+                            "com o mesmo CT-e em alguns minutos para buscar a guia "
+                            "(nada novo será enviado)."
+                        )
+                        return resultado
                 else:
                     situacao_anterior = anterior["situacao"]["codigo"]
+                    resultado.numero_recibo = recibo_anterior
+                    resultado.situacao = anterior["situacao"]
+                    resultado.guias = anterior["guias"]
                     if situacao_anterior in CODIGOS_PENDENTES:
-                        # A UF pode concluir logo depois: aguarda em vez de devolver
-                        # o recibo para o usuário clicar novamente.
-                        prazo = time.monotonic() + (120 if ambiente == "1" else 90)
-                        while (
-                            situacao_anterior in CODIGOS_PENDENTES
-                            and time.monotonic() < prazo
-                        ):
-                            registrar(
-                                "O lote anterior ainda está em processamento "
-                                f"({situacao_anterior}); aguardando o portal..."
-                            )
-                            time.sleep(max(config.intervalo, 3))
-                            try:
-                                anterior = cliente.consultar_lote(
-                                    recibo_anterior,
-                                    incluir_pdf=False,
-                                    timeout=espera_consulta,
-                                )
-                            except ErroGNRE as erro:
-                                registrar(f"Portal não respondeu ({erro}); tentando de novo.")
-                                continue
-                            situacao_anterior = anterior["situacao"]["codigo"]
-                            resultado.situacao = anterior["situacao"]
-                            resultado.guias = anterior["guias"]
-                        resultado.numero_recibo = recibo_anterior
-                        resultado.situacao = anterior["situacao"]
-                        resultado.guias = anterior["guias"]
+                        registrar(
+                            f"O lote anterior segue em processamento "
+                            f"({situacao_anterior})."
+                        )
                     guias_ok = [
                         guia
                         for guia in anterior["guias"]
@@ -2065,14 +2561,6 @@ def emitir_guia(
                         resultado.numero_recibo = recibo_anterior
                         resultado.situacao = anterior["situacao"]
                         resultado.guias = anterior["guias"]
-                        _registrar_no_indice(
-                            config,
-                            ambiente,
-                            dados.chave,
-                            favorecida,
-                            recibo_anterior,
-                            guias_ok[0],
-                        )
                         resultado.retorno_path = _salvar(
                             config.pasta_saida / f"{base}_resultado.xml", anterior["xml"]
                         )
@@ -2116,70 +2604,96 @@ def emitir_guia(
                         if not resultado.pdf_path:
                             resultado.avisos.append(
                                 "A guia existe, mas o portal não entregou o PDF agora; "
-                                "clique de novo em 'Emitir guia' com o mesmo "
-                                f"CT-e para tentar baixar a guia do recibo {recibo_anterior}."
+                                "o app segue tentando o PDF oficial em segundo plano e "
+                                "abre a guia sozinho quando o portal responder "
+                                f"(recibo {recibo_anterior})."
                             )
                         return resultado
                     if situacao_anterior in CODIGOS_PENDENTES:
                         resultado.numero_recibo = recibo_anterior
                         resultado.situacao = anterior["situacao"]
                         resultado.guias = anterior["guias"]
+                        if cert_divergente:
+                            resultado.avisos.append(
+                                f"Atenção: o certificado atual (CNPJ {cert.cnpj}) não é o "
+                                f"do contribuinte ({contribuinte.cnpj}). Se este lote foi "
+                                "enviado com outro certificado, o portal não vai gerar a "
+                                "guia (erro 603); consulte com o certificado correto."
+                            )
                         resultado.mensagens.append(
                             f"O CT-e {dados.numero} já tem lote em processamento (recibo "
-                            f"{recibo_anterior}); nenhum lote novo foi enviado. Clique de "
-                            "novo em 'Emitir guia' em alguns minutos."
+                            f"{recibo_anterior}); nenhum lote novo foi enviado. Clique "
+                            "de novo em 'Emitir guia' com o mesmo CT-e em alguns "
+                            "minutos para buscar a guia (nada novo será enviado)."
                         )
                         return resultado
+                    if situacao_anterior == "603":
+                        if not _pode_enviar_lote_novo(
+                            config, recibo_anterior, ambiente, registrar
+                        ):
+                            raise ErroGNRE(
+                                _erro_603(recibo_anterior, favorecida, cert.cnpj)
+                            )
                     registrar(
                         f"Lote anterior ({recibo_anterior}) não gerou guia válida "
                         f"(situação {situacao_anterior}); seguindo com o envio."
                     )
 
-            if ambiente == "1":
-                disponibilidade = cliente.disponibilidade_uf(favorecida)
-                if disponibilidade is None:
-                    registrar(
-                        f"Disponibilidade da UF {favorecida} não informada pelo portal; "
-                        "seguindo com o envio."
+            if cert_divergente:
+                registrar(
+                    f"Atenção: o certificado é de {cert.razao_social} "
+                    f"(CNPJ {cert.cnpj}) e o contribuinte é {contribuinte.nome} "
+                    f"(CNPJ {contribuinte.cnpj}); seguindo com o envio."
+                )
+
+            if ambiente == "1" and disponibilidade is not None:
+                comunicacao, requisicao = disponibilidade
+                if comunicacao in {"I", "M"} or requisicao == "I":
+                    raise ErroGNRE(
+                        f"A UF {favorecida} está indisponível no portal GNRE "
+                        f"(comunicação {comunicacao or '?'}, requisição {requisicao or '?'}). "
+                        "O lote não foi enviado; tente novamente mais tarde."
                     )
-                else:
-                    comunicacao, requisicao = disponibilidade
-                    registrar(
-                        f"Disponibilidade da UF {favorecida}: "
-                        f"comunicação {comunicacao or '?'}, requisição {requisicao or '?'}."
+                if comunicacao and comunicacao != "A":
+                    resultado.avisos.append(
+                        f"A UF {favorecida} está com comunicação {comunicacao} no portal; "
+                        "o lote pode demorar a processar."
                     )
-                    if comunicacao in {"I", "M"} or requisicao == "I":
-                        raise ErroGNRE(
-                            f"A UF {favorecida} está indisponível no portal GNRE "
-                            f"(comunicação {comunicacao or '?'}, requisição {requisicao or '?'}). "
-                            "O lote não foi enviado; tente novamente mais tarde."
-                        )
-                    if comunicacao and comunicacao != "A":
-                        resultado.avisos.append(
-                            f"A UF {favorecida} está com comunicação {comunicacao} no portal; "
-                            "o lote pode demorar a processar."
-                        )
-                    if requisicao and requisicao != "A":
-                        resultado.avisos.append(
-                            f"A UF {favorecida} está com a requisição em {requisicao} no portal; "
-                            "o lote pode demorar a processar."
-                        )
+                if requisicao and requisicao != "A":
+                    resultado.avisos.append(
+                        f"A UF {favorecida} está com a requisição em {requisicao} no portal; "
+                        "o lote pode demorar a processar."
+                    )
 
             registrar(
                 f"Enviando lote para a {NOME_AMBIENTE[ambiente]} "
                 f"(receita {regras.receita}, UF {favorecida})..."
             )
             t0 = time.monotonic()
-            try:
-                recepcao = cliente.recepcionar_lote(lote_xml)
-            except ErroGNRE:
-                salvar_bruto("recepcao_erro")
-                if cliente.ultima_resposta is None:
-                    resultado.avisos.append(
-                        "Sem resposta do portal durante a recepção: o lote pode ter sido aceito. "
-                        "Confira no portal GNRE antes de reenviar."
-                    )
-                raise
+            recepcao: dict | None = None
+            tentativas_recepcao = 3
+            for tentativa_recepcao in range(1, tentativas_recepcao + 1):
+                try:
+                    recepcao = cliente.recepcionar_lote(lote_xml)
+                    break
+                except ErroGNRE as erro:
+                    # 197 é recusa genérica do portal e costuma ser passageira:
+                    # o mesmo lote é reenviado (o portal deduplica por CT-e, não
+                    # gera guia em duplicidade).
+                    if "(197" in str(erro) and tentativa_recepcao < tentativas_recepcao:
+                        registrar(
+                            "O portal recusou o recebimento (197); nova tentativa "
+                            f"em 5s ({tentativa_recepcao}/{tentativas_recepcao - 1})."
+                        )
+                        time.sleep(5)
+                        continue
+                    salvar_bruto("recepcao_erro")
+                    if cliente.ultima_resposta is None:
+                        resultado.avisos.append(
+                            "Sem resposta do portal durante a recepção: o lote pode ter sido aceito. "
+                            "Confira no portal GNRE antes de reenviar."
+                        )
+                    raise
             etapa("recepcao", t0)
             resultado.numero_recibo = recepcao["numero_recibo"]
             resultado.situacao = recepcao["situacao"]
@@ -2198,6 +2712,23 @@ def emitir_guia(
                     f"({recepcao['situacao']['descricao']}); o processamento segue normalmente."
                 )
 
+            if entregar_ao_painel and recepcao["situacao"]["codigo"] == "100":
+                # O recibo já existe: o painel de acompanhamento assume a
+                # consulta agora e o botão Emitir libera no mesmo instante,
+                # para o próximo CT-e sair sem esperar os 30 s de consulta.
+                resultado.sucesso = False
+                resultado.falha_origem = "portal"
+                resultado.mensagens.append(
+                    f"PORTAL GNRE: lote recebido (recibo {resultado.numero_recibo}). "
+                    "O processamento segue no painel Guias em acompanhamento, que "
+                    "entrega o PDF sozinho; você já pode emitir outra guia agora."
+                )
+                registrar(
+                    f"Recibo {resultado.numero_recibo} entregue ao painel Guias em "
+                    "acompanhamento; liberando para a próxima guia."
+                )
+                return resultado
+
             consulta = {
                 "situacao": {"codigo": "", "descricao": "aguardando processamento"},
                 "guias": [],
@@ -2210,32 +2741,56 @@ def emitir_guia(
             # o portal responde devagar, o limite cresce para não perder a
             # resposta que estava a caminho.
             limite_poll = POLL_TIMEOUT[ambiente]
-            esperas = POLL_ESPERAS
             t0 = time.monotonic()
-            prazo_final = t0 + POLL_PRAZO[ambiente]
-            for tentativa in range(1, config.tentativas + 1):
+            prazo_final = t0 + prazo_consulta
+            registrar(
+                "Lote enviado; consultando o portal por até "
+                f"{rotulo_prazo(prazo_consulta)} para concluir a guia..."
+            )
+            ultimo_registro = time.monotonic()
+            ultimo_codigo = ""
+            tentativa = 0
+            while time.monotonic() < prazo_final:
+                tentativa += 1
                 codigo = consulta["situacao"]["codigo"]
                 if codigo in CODIGOS_CONCLUIDOS:
                     break
                 if codigo and codigo not in CODIGOS_PENDENTES:
+                    if codigo == "603":
+                        raise ErroGNRE(
+                            "Processamento interrompido (603). "
+                            + _erro_603(resultado.numero_recibo, favorecida, cert.cnpj)
+                        )
+                    # 404 = o portal não processou o lote. Reenviar devolve o
+                    # mesmo recibo (dedup por CT-e) e a guia não sai.
+                    if codigo == "404":
+                        resultado.situacao = consulta["situacao"]
+                        resultado.guias = consulta["guias"]
+                        resultado.falha_origem = "portal"
+                        raise ErroGNRE(
+                            "PORTAL GNRE: o portal não processou o lote (recibo "
+                            f"{resultado.numero_recibo}) — 404: "
+                            f"{consulta['situacao']['descricao']}. Nenhuma guia foi "
+                            "gerada. Isso é do portal, não do certificado. Tente "
+                            "de novo em alguns minutos."
+                        )
                     raise ErroGNRE(
                         f"Processamento interrompido ({codigo}: {consulta['situacao']['descricao']})."
                     )
-                if time.monotonic() > prazo_final:
-                    registrar(
-                        "Tempo máximo de espera do processamento atingido; "
-                        "a guia pode ser buscada clicando de novo com o mesmo CT-e."
-                    )
-                    break
-                if tentativa > 1 or codigo:
-                    espera = min(
-                        config.intervalo, esperas[min(tentativa - 2, len(esperas) - 1)]
-                    )
-                    registrar(
-                        f"Lote ainda em processamento ({codigo or 'sem código'}); "
-                        f"aguardando {espera:.1f}s..."
-                    )
-                    time.sleep(espera)
+                if tentativa > 1:
+                    time.sleep(POLL_INTERVALO[ambiente])
+                    agora = time.monotonic()
+                    if (
+                        codigo != ultimo_codigo
+                        or agora - ultimo_registro >= POLL_REGISTRO_S
+                    ):
+                        registrar(
+                            "Lote em processamento no portal "
+                            f"({codigo or 'sem código'}); aguardando... "
+                            f"({int(max(prazo_final - agora, 0))}s restantes)"
+                        )
+                        ultimo_registro = agora
+                        ultimo_codigo = codigo
                 try:
                     consulta = cliente.consultar_lote(
                         resultado.numero_recibo,
@@ -2246,17 +2801,28 @@ def emitir_guia(
                     salvar_bruto("resultado_erro")
                     ultima_falha = str(erro)
                     falhas_seguidas += 1
-                    registrar(
-                        f"Portal não respondeu em {limite_poll}s; consultando de novo "
-                        f"(falha {falhas_seguidas}/{config.tentativas})."
-                    )
-                    if limite_poll < 60:
+                    limitado = "429" in str(erro)
+                    if falhas_seguidas <= 3 or falhas_seguidas % 10 == 0:
+                        if limitado:
+                            registrar(
+                                "Portal limitou as consultas (429); "
+                                f"nova tentativa em instantes (falha {falhas_seguidas})."
+                            )
+                        else:
+                            registrar(
+                                f"Portal não respondeu em {limite_poll}s; consultando de novo "
+                                f"(falha {falhas_seguidas})."
+                            )
+                    if limitado:
+                        # Rajada: o limitador devolve 429 em consultas seguidas.
+                        time.sleep(6)
+                    elif limite_poll < 60:
                         limite_poll = min(limite_poll * 2, 60)
                         registrar(
                             f"O portal está respondendo devagar; próxima consulta "
                             f"espera até {limite_poll}s."
                         )
-                    if tentativa >= config.tentativas or falhas_seguidas >= 6:
+                    if falhas_seguidas >= 30:
                         break
                     continue
                 ultima_falha = None
@@ -2266,17 +2832,23 @@ def emitir_guia(
 
             if resultado.situacao is None or resultado.situacao["codigo"] not in CODIGOS_CONCLUIDOS:
                 resultado.sucesso = False
+                resultado.falha_origem = "portal"
                 if resultado.situacao and resultado.situacao["codigo"] in CODIGOS_PENDENTES:
                     texto = (
-                        "O lote continua em processamento no portal. "
-                        f"Recibo {resultado.numero_recibo}: clique de novo em "
-                        "'Emitir guia' em alguns minutos para buscar a guia."
+                        "PORTAL GNRE: o portal ainda não concluiu o lote depois de "
+                        f"{rotulo_prazo(prazo_consulta)} de consulta. "
+                        f"Recibo {resultado.numero_recibo}: o lote está em processamento "
+                        "no portal (não é o certificado). Clique de novo em 'Emitir "
+                        "guia' com o mesmo CT-e mais tarde para buscar a guia (nada "
+                        "novo será enviado)."
                     )
                 else:
                     texto = (
-                        "O lote foi recebido pelo portal, mas a consulta não respondeu a tempo. "
-                        f"Recibo {resultado.numero_recibo}: clique de novo em "
-                        "'Emitir guia' para buscar a guia antes de reenviar."
+                        "PORTAL GNRE: o lote foi recebido, mas a consulta não respondeu "
+                        f"a tempo ({rotulo_prazo(prazo_consulta)}). Recibo "
+                        f"{resultado.numero_recibo}: clique de novo em 'Emitir guia' "
+                        "com o mesmo CT-e mais tarde para buscar a guia (nada novo "
+                        "será enviado)."
                     )
                 if ultima_falha:
                     texto += f" Última falha: {ultima_falha}"
@@ -2334,6 +2906,7 @@ def emitir_guia(
                 if guia["codigo"] and guia["codigo"] not in CODIGOS_GUIA_OK
             ]
             if erros:
+                resultado.falha_origem = "portal"
                 for guia in erros:
                     codigo_guia = guia["codigo"]
                     descricao_guia = guia.get("descricao") or ""
@@ -2341,8 +2914,8 @@ def emitir_guia(
                     if codigo_guia == "703" or "703" in descricao_guia:
                         resultado.uf_indisponivel = True
                         texto = (
-                            f"Guia não emitida (703): a UF {favorecida} não respondeu ao "
-                            "portal GNRE; o lote foi recebido"
+                            f"PORTAL GNRE: guia não emitida (703) — a UF {favorecida} "
+                            "não respondeu ao portal; o lote foi recebido"
                         )
                         if resultado.numero_recibo:
                             texto += f" (recibo {resultado.numero_recibo})"
@@ -2355,19 +2928,15 @@ def emitir_guia(
                         resultado.mensagens.append(texto)
                     else:
                         resultado.mensagens.append(
-                            f"Guia rejeitada ({codigo_guia}: {guia['descricao']})."
+                            f"PORTAL GNRE: a guia foi rejeitada/invalidada pelo portal "
+                            f"({codigo_guia}: {guia['descricao']}). Isso é do portal/UF, "
+                            "não do certificado. Se os dados do CT-e estiverem corretos, "
+                            "pode ser instabilidade do portal; tente de novo em alguns "
+                            "minutos."
                         )
                 resultado.sucesso = False
             else:
                 resultado.sucesso = True
-                _registrar_no_indice(
-                    config,
-                    ambiente,
-                    dados.chave,
-                    favorecida,
-                    resultado.numero_recibo or "",
-                    guias_validas[0] if guias_validas else {},
-                )
 
             if resultado.situacao["codigo"] == "403":
                 resultado.avisos.append(
@@ -2380,7 +2949,10 @@ def emitir_guia(
 
     except (ErroGNRE, ErroCTe, FileNotFoundError, ValueError) as erro:
         resultado.sucesso = False
-        resultado.mensagens.append(str(erro))
+        texto = str(erro)
+        origem = resultado.falha_origem or classificar_falha(texto, erro)
+        resultado.falha_origem = origem
+        resultado.mensagens.append(rotular_falha(texto, origem))
         return resultado
     finally:
         resumo = " | ".join(f"{nome} {segundos:.1f}s" for nome, segundos in tempos.items())
@@ -2388,6 +2960,71 @@ def emitir_guia(
             f"Tempos: {resumo + ' | ' if resumo else ''}"
             f"total {time.monotonic() - inicio_geral:.1f}s."
         )
+
+
+def reenviar_lote(
+    lote_xml: str,
+    config: ConfigGNRE | None = None,
+    ambiente: str | None = None,
+    log: Callable[[str], None] | None = None,
+) -> dict:
+    """Reenvia o lote já montado na recepção; o portal deduplica por CT-e."""
+    if config is None:
+        config = carregar_config()
+    ambiente = str(ambiente or config.ambiente)
+    if ambiente not in URLS:
+        raise ErroGNRE("Ambiente deve ser '1' (produção) ou '2' (homologação).")
+    cert = carregar_certificado(config.caminho_pfx, config.senha)
+    with ClienteGNRE(
+        cert,
+        ambiente=ambiente,
+        timeout=config.timeout,
+        verificar_ssl=config.verificar_ssl,
+        log=log,
+    ) as cliente:
+        return cliente.recepcionar_lote(lote_xml)
+
+
+def linha_disponibilidade(uf: str, valor: tuple[str, str] | None) -> str:
+    """Linha do log que separa problema da UF de problema do processamento."""
+    if valor is None:
+        return (
+            f"Disponibilidade da UF {uf} não informada pelo portal; "
+            "se a guia demorar, a falha só aparecerá no envio."
+        )
+    comunicacao, requisicao = valor
+    texto = (
+        f"Disponibilidade da UF {uf}: comunicação {comunicacao or '?'}, "
+        f"requisição {requisicao or '?'}"
+    )
+    if comunicacao == "A" and requisicao == "A":
+        return (
+            texto
+            + " — a UF está ok; se a guia demorar, a falha é do processamento "
+            "do lote (WS)."
+        )
+    return texto + " — atenção: o problema está na UF, não no app."
+
+
+def disponibilidade_uf(
+    uf: str,
+    config: ConfigGNRE | None = None,
+    ambiente: str | None = None,
+) -> tuple[str, str] | None:
+    """Status da UF no portal; None quando o portal não informou."""
+    if config is None:
+        config = carregar_config()
+    ambiente = str(ambiente or config.ambiente)
+    if ambiente not in URLS:
+        raise ErroGNRE("Ambiente deve ser '1' (produção) ou '2' (homologação).")
+    cert = carregar_certificado(config.caminho_pfx, config.senha)
+    with ClienteGNRE(
+        cert,
+        ambiente=ambiente,
+        timeout=config.timeout,
+        verificar_ssl=config.verificar_ssl,
+    ) as cliente:
+        return cliente.disponibilidade_uf(uf)
 
 
 def baixar_pdf_recibo(
@@ -2398,8 +3035,13 @@ def baixar_pdf_recibo(
     municipio_nome: str = "",
     gerar_local: bool = True,
     conferir: bool = True,
+    cliente: ClienteGNRE | None = None,
 ) -> ResultadoEmissao:
-    """Consulta um recibo já recebido e grava o PDF, sem reenviar o lote."""
+    """Consulta um recibo já recebido e grava o PDF, sem reenviar o lote.
+
+    ``cliente`` reaproveita a sessão mTLS de quem já está consultando (o painel
+    de acompanhamento), evitando um handshake novo a cada consulta.
+    """
     if config is None:
         config = carregar_config()
     ambiente = str(ambiente or config.ambiente)
@@ -2417,17 +3059,21 @@ def baixar_pdf_recibo(
     resultado.numero_recibo = recibo
     base = f"GNRE_recibo_{recibo}_{datetime.now():%Y%m%d_%H%M%S}"
     try:
-        registrar("Carregando certificado digital...")
-        cert = carregar_certificado(config.caminho_pfx, config.senha)
-        with ClienteGNRE(
-            cert,
-            ambiente=ambiente,
-            timeout=config.timeout,
-            verificar_ssl=config.verificar_ssl,
-            log=registrar,
-        ) as cliente:
+        if cliente is None:
+            registrar("Carregando certificado digital...")
+            cert = carregar_certificado(config.caminho_pfx, config.senha)
+            gerenciador = ClienteGNRE(
+                cert,
+                ambiente=ambiente,
+                timeout=config.timeout,
+                verificar_ssl=config.verificar_ssl,
+                log=registrar,
+            )
+        else:
+            gerenciador = nullcontext(cliente)
+        with gerenciador as cli:
             registrar(f"Consultando o recibo {recibo} na {NOME_AMBIENTE[ambiente]}...")
-            consulta = cliente.consultar_lote(
+            consulta = cli.consultar_lote(
                 recibo, incluir_pdf=False, timeout=min(config.timeout, 60)
             )
             resultado.situacao = consulta["situacao"]
@@ -2454,7 +3100,7 @@ def baixar_pdf_recibo(
             limite_pdf = min(config.timeout, 45)
             for tentativa in range(1, 4):
                 try:
-                    consulta_pdf = cliente.consultar_lote(
+                    consulta_pdf = cli.consultar_lote(
                         recibo, incluir_pdf=True, timeout=limite_pdf
                     )
                 except ErroGNRE as erro:

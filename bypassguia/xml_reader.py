@@ -246,6 +246,8 @@ def _ler_cte(root: ET.Element, caminho: Path) -> Guia:
         referencia_ano=(dh_emi or hoje).year,
         vencimento=vencimento,
         emissao=dh_emi,
+        valor_mercadoria=_decimal(_texto(inf, "vCarga")),
+        valor_cte=_decimal(_texto(inf, "vTPrest")),
         observacao=f"CT-e {chave}",
         origem="cte",
         avisos=avisos,

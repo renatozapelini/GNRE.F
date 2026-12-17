@@ -162,6 +162,10 @@ class PortalEdocs:
 
     def __enter__(self) -> "PortalEdocs":
         self.sessao = requests.Session()
+        # O Edocs é um servidor interno da LAN (10.15.1.140). Em máquina com
+        # proxy do Windows ativo, o requests mandava a requisição pelo proxy
+        # e estourava timeout de leitura.
+        self.sessao.trust_env = False
         self._entrar()
         self._escolher_empresa()
         return self

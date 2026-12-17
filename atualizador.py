@@ -8,6 +8,7 @@ Documentos\\ConfGNRE-Faturamento fica intacta.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +31,12 @@ CABECALHOS = {
 }
 TEMPO_LIMITE = 30.0
 BLOCO = 256 * 1024
+HOSPEDEIROS_ASSET = (
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+)
 
 
 class ErroAtualizacao(RuntimeError):
@@ -44,6 +52,7 @@ class Atualizacao:
     tamanho: int
     nome: str
     tipo: str = "exe"  # "instalador" (pacote completo) ou "exe" (só o programa)
+    digest: str = ""  # "sha256:<hex>" informado pelo GitHub, quando houver
 
 
 def _numeros(versao: str) -> tuple[int, ...]:
@@ -142,6 +151,7 @@ def consultar_ultima() -> Atualizacao:
         tamanho=tamanho,
         nome=str(escolhido.get("name") or NOME_ASSET),
         tipo=tipo,
+        digest=str(escolhido.get("digest") or "").strip(),
     )
 
 
@@ -160,14 +170,22 @@ def baixar(
     parcial = destino.with_name(destino.name + ".parcial")
 
     recebido = 0
+    resumo = hashlib.sha256()
     try:
         with _requisitar(atualizacao.url) as resposta, parcial.open("wb") as arquivo:
+            hospedeiro = urllib.parse.urlsplit(resposta.geturl()).hostname or ""
+            if hospedeiro and hospedeiro not in HOSPEDEIROS_ASSET:
+                raise ErroAtualizacao(
+                    f"O download foi redirecionado para {hospedeiro}, "
+                    "fora do GitHub; atualização cancelada."
+                )
             total = int(resposta.headers.get("Content-Length") or atualizacao.tamanho or 0)
             while True:
                 bloco = resposta.read(BLOCO)
                 if not bloco:
                     break
                 arquivo.write(bloco)
+                resumo.update(bloco)
                 recebido += len(bloco)
                 if progresso is not None and total:
                     progresso(recebido, total)
@@ -176,6 +194,13 @@ def baixar(
             raise ErroAtualizacao(
                 f"O download terminou com {recebido} bytes, menor que um executável válido."
             )
+        if atualizacao.digest.lower().startswith("sha256:"):
+            esperado = atualizacao.digest.split(":", 1)[1].strip().lower()
+            if esperado and esperado != resumo.hexdigest():
+                raise ErroAtualizacao(
+                    "O arquivo baixado não confere com a assinatura SHA-256 da "
+                    "release do GitHub; atualização cancelada."
+                )
         if parcial.read_bytes()[:2] != b"MZ":
             raise ErroAtualizacao("O arquivo baixado não é um executável do Windows.")
         os.replace(parcial, destino)
@@ -237,6 +262,7 @@ def instalar(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except OSError as erro:
         raise ErroAtualizacao(f"Não foi possível iniciar o instalador: {erro}") from erro

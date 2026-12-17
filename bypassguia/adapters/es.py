@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import re
+import time
 from pathlib import Path
 
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeout
 
 from ..models import Guia, somente_digitos
-from .base import BaseAdapter, DivergenciaGuia, FalhaPortal, Resultado, normalizar
+from .base import BaseAdapter, CaptchaRequerido, DivergenciaGuia, FalhaPortal, Resultado, normalizar
 
 
 class AdapterES(BaseAdapter):
@@ -41,7 +42,7 @@ class AdapterES(BaseAdapter):
             cfg["servico_autonomo"] if guia.emitente.cpf else cfg["servico_outros_estados"]
         )
         page.select_option("#idServico", str(codigo_servico))
-        page.wait_for_timeout(300)
+        page.wait_for_timeout(900 if self.calmo else 300)
 
         self.preencher(page, "#datReferencia", guia.referencia_aaaa_mm)
         self.preencher(page, "#datVencimento", guia.vencimento.isoformat())
@@ -59,13 +60,9 @@ class AdapterES(BaseAdapter):
         self.log("ES: avançando para a conferência do DUA", "passo")
         self.clicar_texto(page, "Próximo")
 
-        try:
-            page.get_by_text("Gerar DUA", exact=False).first.wait_for(
-                state="visible", timeout=30000
-            )
-        except PlaywrightTimeout as erro:
+        if not self._esperar_conferencia(page):
             self.diagnostico(page, "conferencia")
-            raise FalhaPortal("ES: a conferência não abriu. " + self.erro_na_pagina(page)) from erro
+            raise FalhaPortal("ES: a conferência não abriu. " + self.erro_na_pagina(page))
 
         self._conferir_resumo(page, guia, codigo_servico)
         self.log("ES: conferência OK, gerando o DUA", "passo")
@@ -89,6 +86,37 @@ class AdapterES(BaseAdapter):
         )
 
     # ------------------------------------------------------------------ internos
+    def _gerar_dua_visivel(self, page: Page) -> bool:
+        try:
+            return page.get_by_text("Gerar DUA", exact=False).first.is_visible(timeout=200)
+        except Exception:
+            return False
+
+    def _esperar_conferencia(self, page: Page) -> bool:
+        limite = time.monotonic() + 30.0
+        while time.monotonic() < limite:
+            if self._gerar_dua_visivel(page):
+                return True
+            if self.tem_captcha(page):
+                if self.aguardar_captcha(
+                    page,
+                    lambda: self._gerar_dua_visivel(page),
+                    "conferencia",
+                    "o portal pediu captcha antes da conferência do DUA. "
+                    "Resolva o captcha no navegador e clique em Próximo se necessário",
+                ):
+                    return True
+                self.falhar_captcha(
+                    page,
+                    "conferencia",
+                    "ES: o portal pediu captcha.",
+                    "ES: tempo esgotado aguardando a resolução do captcha.",
+                )
+            if self.pagina_fechada(page):
+                raise FalhaPortal("ES: o navegador foi fechado.")
+            page.wait_for_timeout(400)
+        return self._gerar_dua_visivel(page)
+
     def _conferir_resumo(self, page: Page, guia: Guia, codigo_servico: str) -> None:
         corpo = normalizar(page.inner_text("body"))
         faltas = []
@@ -107,22 +135,59 @@ class AdapterES(BaseAdapter):
             )
 
     def _gerar_e_capturar(self, page: Page, guia: Guia) -> bytes:
-        try:
-            with page.expect_download(timeout=15000) as evento:
-                self.clicar_texto(page, "Gerar DUA")
-            download = evento.value
-            caminho: Path | None = download.path()
-            if caminho:
-                return caminho.read_bytes()
-        except PlaywrightTimeout:
-            pass
+        downloads: list = []
 
+        # Função nomeada, não downloads.append: o Playwright grava atributos
+        # no handler e métodos nativos (list.append) não os aceitam.
+        def guardar_download(download) -> None:
+            downloads.append(download)
+
+        page.on("download", guardar_download)
         try:
-            page.wait_for_selector("a[href*='html-dua']", timeout=45000)
-        except PlaywrightTimeout as erro:
+            # Depois deste clique o DUA é gerado: não repetir a tentativa.
+            self.submeteu = True
+            self.clicar_texto(page, "Gerar DUA")
+            limite = time.monotonic() + 45.0
+            while time.monotonic() < limite:
+                if downloads:
+                    caminho: Path | None = downloads[0].path()
+                    if caminho:
+                        return caminho.read_bytes()
+                if self.visivel(page, "a[href*='html-dua']"):
+                    break
+                if self.tem_captcha(page):
+                    resolvido = self.aguardar_captcha(
+                        page,
+                        lambda: bool(downloads) or self.visivel(page, "a[href*='html-dua']"),
+                        "geracao",
+                        "o portal pediu captcha na geração do DUA. "
+                        "Resolva o captcha no navegador e conclua a geração",
+                    )
+                    if not resolvido:
+                        self.falhar_captcha(
+                            page,
+                            "geracao",
+                            "ES: o portal pediu captcha na geração do DUA.",
+                            "ES: tempo esgotado aguardando a resolução do captcha na geração do DUA.",
+                        )
+                    if downloads:
+                        caminho = downloads[0].path()
+                        if caminho:
+                            return caminho.read_bytes()
+                    break
+                if self.pagina_fechada(page):
+                    raise FalhaPortal("ES: o navegador foi fechado durante a geração do DUA.")
+                page.wait_for_timeout(400)
+        finally:
+            try:
+                page.remove_listener("download", guardar_download)
+            except Exception:
+                pass
+
+        if not self.visivel(page, "a[href*='html-dua']"):
             raise FalhaPortal(
                 "ES: a tela de sucesso do DUA não abriu. " + self.erro_na_pagina(page)
-            ) from erro
+            )
 
         link = page.locator("a[href*='html-dua']").first.get_attribute("href") or ""
         if not link:

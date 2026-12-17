@@ -43,6 +43,7 @@ hiddenimports = [
     "bypassguia.adapters.es",
     "bypassguia.adapters.pr",
     "bypassguia.adapters.sp",
+    "bypassguia.janela",
     "cte_painel",
     "cte_gnre",
     "cte_leitor",

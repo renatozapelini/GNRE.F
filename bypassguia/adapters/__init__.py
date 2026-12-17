@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
-from .base import BaseAdapter, CaptchaRequerido, DivergenciaGuia, FalhaPortal, Resultado
+from .base import (
+    BaseAdapter,
+    CaptchaRequerido,
+    DivergenciaGuia,
+    FalhaPortal,
+    LoteConcluido,
+    RecusaPortal,
+    Resultado,
+)
 from .es import AdapterES
 from .pr import AdapterPR
 from .sp import AdapterSP
@@ -31,6 +39,8 @@ __all__ = [
     "CaptchaRequerido",
     "DivergenciaGuia",
     "FalhaPortal",
+    "LoteConcluido",
+    "RecusaPortal",
     "Resultado",
     "adapter_para",
 ]
